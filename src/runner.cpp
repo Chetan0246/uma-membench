@@ -306,6 +306,7 @@ int run_one(Config& cfg, RunOutcome* out, const ContentionInfo* contention,
   spec.gate_measured = measured_gate;
   PinReport pin_report;
   spec.pin = &pin_report;
+  spec.gpu = &outcome.gpu;
   outcome.has_thermal = true;
   outcome.thermal_before = sample_thermal();
   if (outcome.has_contention) outcome.contention.thermal_before = outcome.thermal_before;

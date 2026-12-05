@@ -123,6 +123,11 @@ struct Spec {
   bool validate = true;  // run the reference implementation and compare
   Fp16Conv fp16_conv = Fp16Conv::Auto;  // resolved before running, recorded in metadata
   PinPolicy pin = PinPolicy::None;      // worker affinity, recorded in metadata
+  /// Vulkan backend only: zero-copy mapping or explicit staged copies.
+  GpuMemoryMode gpu_memory = GpuMemoryMode::ZeroCopy;
+  /// Execution engine. Vulkan supports scan/scoring/gather/compact/quant; topk and
+  /// metadata are refused with exit code 3 rather than faked.
+  Backend backend = Backend::Cpu;
   std::string label;     // profile name, used in the experiment id
 
   /// Resolved number of selected blocks (>= 1, <= blocks()).
@@ -330,6 +335,42 @@ std::string spec_to_json(const Spec& spec);
 /// Traffic definition sentence for the op, stored in metadata so a result explains
 /// itself (mirrors the CPU workload behaviour).
 std::string traffic_definition(Op op);
+
+// ---------------------------------------------------------------------------
+// Vulkan execution of KV operations (M5.3)
+// ---------------------------------------------------------------------------
+/// True for the five operations that have a GPU kernel (scan, scoring, gather, compact,
+/// quant). `topk` and `metadata` are refused on the GPU and run on the CPU instead.
+bool kv_gpu_supports(Op op);
+
+struct GpuRepTiming {
+  double e2e_ms = 0.0;      // host clock around submit..fence
+  double kernel_ms = -1.0;  // device timestamps; -1 when the device cannot time a dispatch
+  double transfer_ms = -1.0;  // staged mode: H2D + D2H; 0 for zero-copy
+};
+
+/// One GPU pass: per-repetition timings plus the scan fold (0 for other ops).
+struct GpuKvPass {
+  std::vector<GpuRepTiming> reps;
+  std::uint64_t checksum = 0;
+  // What the device actually used, recorded in metadata.gpu so a staged run can never be
+  // mistaken for a zero-copy one.
+  std::string memory_mode;
+  std::string memory_type_flags;
+  std::uint32_t heap_index = 0;
+  bool timestamp_supported = false;
+  float timestamp_period_ns = 0.0f;
+  std::uint32_t timestamp_valid_bits = 0;
+};
+
+/// Runs `total_reps` repetitions of the operation on the device. Inputs are read from and
+/// outputs written back into `ws`, so the CPU reference can verify them afterwards.
+GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps);
+
+/// Compares the GPU outputs now held in `ws` against the CPU reference buffers
+/// (`ws.ref_*`) and the reference outcome. Empty string on success.
+std::string verify_gpu_against_reference(const Spec& spec, Workspace& ws, std::uint64_t checksum,
+                                         const OpOutcome& reference);
 
 // ---------------------------------------------------------------------------
 // Experiment driver

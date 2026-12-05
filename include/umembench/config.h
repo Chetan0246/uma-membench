@@ -50,6 +50,7 @@ struct Config {
 
   // backend-specific
   int vulkan_device_index = -1;        // -1 => auto-select integrated GPU
+  GpuMemoryMode gpu_memory = GpuMemoryMode::ZeroCopy;  // staged adds explicit H2D/D2H copies
   bool allow_software_vulkan = false;  // permit llvmpipe/lavapipe as a *control*
 
   // runner behaviour

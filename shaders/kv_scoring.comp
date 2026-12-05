@@ -1,0 +1,44 @@
+#version 450
+// kv_scoring: per-block sum of squares, matching the CPU reference definition
+// (src/kv/kv_ops.cpp block_score). One workgroup per block, shared-memory reduction
+// (portable: no subgroup assumption), thread 0 writes the float32 score.
+//
+// FP16 storage is decoded with unpackHalf2x16 on uint words; FP32 storage reads the same
+// words with uintBitsToFloat. Scores are compared against the CPU reference with a
+// tolerance (they are accumulated in a different order), see docs/kv_workload_model.md.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Data { uint data[]; };
+layout(std430, binding = 1) buffer Scores { float scores[]; };
+
+layout(push_constant) uniform Params {
+  uint block_words;  // 32-bit words per block
+  uint fp16;
+} params;
+
+shared float partial[256];
+
+void main() {
+  const uint block = gl_WorkGroupID.x;
+  const uint base = block * params.block_words;
+  float sum = 0.0;
+  for (uint j = gl_LocalInvocationID.x; j < params.block_words; j += gl_WorkGroupSize.x) {
+    const uint word = data[base + j];
+    if (params.fp16 == 1u) {
+      const vec2 v = unpackHalf2x16(word);
+      sum += v.x * v.x + v.y * v.y;
+    } else {
+      const float f = uintBitsToFloat(word);
+      sum += f * f;
+    }
+  }
+  partial[gl_LocalInvocationID.x] = sum;
+  barrier();
+  for (uint s = gl_WorkGroupSize.x / 2u; s > 0u; s >>= 1) {
+    if (gl_LocalInvocationID.x < s) {
+      partial[gl_LocalInvocationID.x] += partial[gl_LocalInvocationID.x + s];
+    }
+    barrier();
+  }
+  if (gl_LocalInvocationID.x == 0u) scores[block] = partial[0];
+}

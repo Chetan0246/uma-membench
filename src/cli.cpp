@@ -159,6 +159,8 @@ KV mode (synthetic KV-cache operations; see docs/kv_workload_model.md):
   --access <seq|strided|random>                  --stride-blocks <n>
   --fp16-conv <auto|f16c|scalar>  FP16 decode path (default auto; recorded in metadata)
   --pin <none|physical|compact>  worker affinity (default none; recorded in metadata)
+  --backend <cpu|vulkan>         KV execution engine (default cpu)
+  --gpu-memory <zero-copy|staged> Vulkan memory path (default zero-copy)
   --threads <n> --warmup <n> --repetitions <n> --seed <n> --max-size <size>
   --out <dir> --force --no-validate --dry-run --print-profile
 
@@ -378,6 +380,21 @@ CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
       if (!kv::parse_dtype(value, options.kv_spec.geometry.dtype)) {
         throw Error(ErrorCode::Usage, "--dtype expects fp32|fp16, got '" + value + "'");
       }
+    } else if (arg == "--gpu-memory") {
+      const std::string value = next_value(arg);
+      if (!parse_gpu_memory(value, options.kv_spec.gpu_memory)) {
+        throw Error(ErrorCode::Usage,
+                    "--gpu-memory expects zero-copy|staged, got '" + value + "'");
+      }
+    } else if (arg == "--backend") {
+      const std::string value = next_value(arg);
+      if (value == "cpu") {
+        options.kv_backend = Backend::Cpu;
+      } else if (value == "vulkan" || value == "gpu") {
+        options.kv_backend = Backend::Vulkan;
+      } else {
+        throw Error(ErrorCode::Usage, "--backend expects cpu|vulkan, got '" + value + "'");
+      }
     } else if (arg == "--pin") {
       const std::string value = next_value(arg);
       if (!parse_pin_policy(value, options.kv_spec.pin)) {
@@ -591,6 +608,7 @@ int dispatch_cli(const CliOptions& options) {
     // --selectivity is the single-run form of --sweep-selectivity; both resolve to
     // k = max(1, round(selectivity * blocks)) inside the spec.
     kv::Spec spec = options.kv_spec;
+    spec.backend = options.kv_backend;
     if (options.kv_selectivity_given) spec.selectivity = options.kv_selectivity;
     if (options.dry_run) {
       if (options.kv_sweep) {

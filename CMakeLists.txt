@@ -99,6 +99,7 @@ add_library(umembench_core STATIC
   src/kv/kv_profile.cpp
   src/kv/kv_experiment.cpp
   src/kv/kv_sweep.cpp
+  src/kv/kv_vulkan.cpp
   src/kv/json_lite.cpp
   src/backends/cpu_backend.cpp
   src/backends/vulkan_backend.cpp
@@ -121,7 +122,8 @@ if(UMB_HAVE_VULKAN)
   # glslc -mfmt=c avoids any external xxd/embedding script.
   set(UMB_SHADER_INC_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen/shader)
   set(UMB_SHADER_INCS "")
-  foreach(shader memtouch memtouch_random noop)
+  foreach(shader memtouch memtouch_random noop
+               kv_scan kv_scoring kv_gather kv_compact kv_quant)
     add_custom_command(
       OUTPUT ${UMB_SHADER_INC_DIR}/${shader}_spirv.inc
       COMMAND ${CMAKE_COMMAND} -E make_directory ${UMB_SHADER_INC_DIR}

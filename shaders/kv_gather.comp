@@ -1,0 +1,21 @@
+#version 450
+// kv_gather: copy the k selected blocks into a contiguous destination.
+// Traffic = 2 * k * block_bytes (read once, write once), matching the CPU path.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+layout(std430, binding = 2) readonly buffer Sel { uint sel[]; };
+
+layout(push_constant) uniform Params {
+  uint block_words;
+  uint k;
+} params;
+
+void main() {
+  const uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.k * params.block_words) return;
+  const uint block = idx / params.block_words;
+  const uint offset = idx % params.block_words;
+  dst[idx] = src[sel[block] * params.block_words + offset];
+}

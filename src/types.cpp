@@ -75,6 +75,27 @@ std::string_view cli_name(Workload v) {
   return "unknown";
 }
 
+std::string_view to_string(GpuMemoryMode mode) {
+  switch (mode) {
+    case GpuMemoryMode::ZeroCopy: return "zero-copy";
+    case GpuMemoryMode::Staged: return "staged";
+  }
+  return "unknown";
+}
+
+bool parse_gpu_memory(std::string_view s, GpuMemoryMode& out) {
+  const std::string v = normalized(s);
+  if (v == "zero_copy" || v == "zerocopy" || v == "zc") {
+    out = GpuMemoryMode::ZeroCopy;
+    return true;
+  }
+  if (v == "staged" || v == "stage" || v == "staging") {
+    out = GpuMemoryMode::Staged;
+    return true;
+  }
+  return false;
+}
+
 std::string_view to_string(Pattern v) {
   switch (v) {
     case Pattern::Sequential: return "sequential";

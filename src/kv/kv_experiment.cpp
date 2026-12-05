@@ -26,6 +26,7 @@
 #include "../parallel_reps.h"
 #include "umembench/affinity.h"
 #include "umembench/backend.h"
+#include "umembench/types.h"
 #include "umembench/config.h"
 #include "umembench/error.h"
 #include "umembench/hardware.h"
@@ -99,6 +100,59 @@ std::uint64_t work_items(const Spec& spec, const Workspace& ws) {
 
 bool is_serial_op(Op op) { return op == Op::TopKSelection; }
 
+/// Metrics for one GPU repetition. Same names as the CPU path so the analysis layer can
+/// compare them directly, plus the device-side split (kernel/e2e/transfer).
+std::vector<Measurement> gpu_metrics(const Spec& spec, const Traffic& traffic,
+                                     const GpuRepTiming& timing, const Workspace& ws) {
+  const double e2e_ms = timing.e2e_ms > 0.0 ? timing.e2e_ms : 1e-9;
+  std::vector<Measurement> metrics{
+      Measurement{"effective_bandwidth_gbps",
+                  static_cast<double>(traffic.useful_bytes) / e2e_ms / 1e6, "GB/s"},
+      Measurement{"total_traffic_gbps",
+                  static_cast<double>(traffic.total_bytes) / e2e_ms / 1e6, "GB/s"},
+      Measurement{"elapsed_ms", timing.e2e_ms, "ms"},
+      Measurement{"e2e_ms", timing.e2e_ms, "ms"},
+      Measurement{"useful_bytes", static_cast<double>(traffic.useful_bytes), "B"},
+      Measurement{"total_traffic_bytes", static_cast<double>(traffic.total_bytes), "B"},
+      Measurement{"elements", static_cast<double>(traffic.elements), "count"},
+      Measurement{"blocks", static_cast<double>(traffic.blocks), "count"},
+      Measurement{"transfer_ms", timing.transfer_ms >= 0.0 ? timing.transfer_ms : 0.0, "ms"},
+  };
+  if (timing.kernel_ms >= 0.0) {
+    metrics.push_back(Measurement{"kernel_ms", timing.kernel_ms, "ms"});
+    metrics.push_back(
+        Measurement{"dispatch_overhead_ms", std::max(0.0, timing.e2e_ms - timing.kernel_ms), "ms"});
+    if (traffic.useful_bytes > 0) {
+      metrics.push_back(Measurement{"kernel_bandwidth_gbps",
+                                    static_cast<double>(traffic.useful_bytes) /
+                                        std::max(timing.kernel_ms, 1e-9) / 1e6,
+                                    "GB/s"});
+    }
+  }
+  if (spec.op == Op::QuantDequant) {
+    // The GPU wrote the dequantized output; measure its error against the source on the
+    // host, exactly like the CPU path does inside the kernel.
+    const std::uint64_t k = ws.selected.size();
+    const std::uint64_t elements = k * spec.geometry.elements_per_block();
+    double sum = 0.0;
+    float worst = 0.0f;
+    for (std::uint64_t i = 0; i < elements; ++i) {
+      const std::uint64_t block = ws.selected[i / spec.geometry.elements_per_block()];
+      const std::uint64_t offset = i % spec.geometry.elements_per_block();
+      const float original =
+          load_element(ws.pool, block * spec.geometry.elements_per_block() + offset,
+                       spec.geometry.dtype);
+      const float diff = std::fabs(ws.quant_out[i] - original);
+      sum += static_cast<double>(diff);
+      worst = std::max(worst, diff);
+    }
+    metrics.push_back(Measurement{"max_abs_error", worst, "unit"});
+    metrics.push_back(Measurement{"mean_abs_error",
+                                  elements > 0 ? sum / static_cast<double>(elements) : 0.0, "unit"});
+  }
+  return metrics;
+}
+
 std::vector<Measurement> measured_metrics(const Spec& spec, const Traffic& traffic,
                                           double elapsed_s, const OpOutcome& outcome) {
   const double seconds = elapsed_s > 0.0 ? elapsed_s : 1e-12;
@@ -151,6 +205,16 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   // guaranteed to use the same one.
   spec.fp16_conv = resolve_fp16_conv(spec.fp16_conv);
   validate(spec);
+
+  if (spec.backend == Backend::Vulkan && !kv_gpu_supports(spec.op)) {
+    // topk and metadata are latency/metadata bound and have no GPU kernel. Refusing is
+    // the documented M5 choice: no GPU number is fabricated for them.
+    throw Error(ErrorCode::BackendUnavailable,
+                std::string("kv backend 'vulkan' does not implement '") +
+                    std::string(cli_name(spec.op)) +
+                    "': that operation is CPU-executed (latency/metadata bound) in M5. "
+                    "Supported on the GPU: scan, scoring, gather, compact, quant.");
+  }
   const Geometry& g = spec.geometry;
 
   // ---- hardware + memory policy -----------------------------------------
@@ -170,7 +234,9 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   }
 
   const int allowed = internal::stoi_or(hw.allowed_cpus, hw.cpu.logical_cpus);
-  const int workers = is_serial_op(spec.op) ? 1 : std::max(1, spec.effective_threads(allowed));
+  const int workers = (spec.backend == Backend::Vulkan)
+                          ? 1
+                          : (is_serial_op(spec.op) ? 1 : std::max(1, spec.effective_threads(allowed)));
   const PinPlan pin_plan = plan_pinning(spec.pin, workers);
   std::vector<int> observed_cpus(static_cast<std::size_t>(workers), -1);
 
@@ -178,7 +244,11 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   std::ostringstream id;
   id << "kv-" << cli_name(spec.op) << '-' << to_string(g.dtype) << '-' << g.tokens << "tok-"
      << g.block_tokens << "bt-" << g.layers << "L" << g.kv_heads << "H" << g.head_dim << "D";
-  if (g.dtype == DType::Fp16) id << '-' << to_string(spec.fp16_conv);
+  if (spec.backend == Backend::Vulkan) {
+    id << "-vulkan-" << to_string(spec.gpu_memory);
+  } else if (g.dtype == DType::Fp16) {
+    id << '-' << to_string(spec.fp16_conv);
+  }
   if (spec.selectivity > 0.0) {
     char sel[32];
     std::snprintf(sel, sizeof(sel), "-sel%.4g", spec.selectivity);
@@ -298,7 +368,8 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   cfg.name = spec.label.empty() ? experiment_id : spec.label;
   cfg.experiment_id = experiment_id;
   cfg.out_dir = out_dir;
-  cfg.backend = Backend::Cpu;
+  cfg.backend = spec.backend;
+  cfg.gpu_memory = spec.gpu_memory;
   cfg.workload = workload_for(spec.op);
   cfg.pattern = pattern_for(spec.access);
   cfg.working_set_bytes = g.pool_bytes();
@@ -314,7 +385,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   outcome.started_utc = now_utc_iso8601();
   outcome.has_contention = false;
   outcome.backend_requested = Backend::Cpu;
-  outcome.backend_used = Backend::Cpu;
+  outcome.backend_used = spec.backend;
   outcome.backend_detail = "kv module: host buffers, phased timing, reference validation";
   outcome.threads = workers;
   outcome.threads_note = is_serial_op(spec.op)
@@ -401,7 +472,25 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
       std::vector<SliceResult>(static_cast<std::size_t>(workers)));
   std::vector<double> windows(static_cast<std::size_t>(total_reps), 0.0);
 
-  {
+  GpuKvPass gpu_pass;
+  const bool on_gpu = (spec.backend == Backend::Vulkan);
+  OpOutcome gpu_outcome;  // element/block counts for the emitted rows
+
+  if (on_gpu) {
+    gpu_pass = run_kv_op_gpu(spec, ws, total_reps);
+    for (int rep = 0; rep < total_reps; ++rep) {
+      windows[static_cast<std::size_t>(rep)] = gpu_pass.reps[static_cast<std::size_t>(rep)].e2e_ms;
+    }
+    outcome.gpu.memory_mode = gpu_pass.memory_mode;
+    outcome.gpu.memory_type_flags = gpu_pass.memory_type_flags;
+    outcome.gpu.heap_index = gpu_pass.heap_index;
+    outcome.gpu.timestamp_supported = gpu_pass.timestamp_supported;
+    outcome.gpu.timestamp_period_ns = gpu_pass.timestamp_period_ns;
+    outcome.gpu.timestamp_valid_bits = gpu_pass.timestamp_valid_bits;
+    gpu_outcome.elements_visited = traffic.elements;
+    gpu_outcome.blocks_visited = traffic.blocks;
+    gpu_outcome.selected = static_cast<std::uint64_t>(spec.selected());
+  } else {
     const std::uint64_t per = workers > 0
                                   ? (items + static_cast<std::uint64_t>(workers) - 1) /
                                         static_cast<std::uint64_t>(workers)
@@ -457,8 +546,10 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
     row.run_index = warm ? rep : rep - spec.warmup;
     row.thread_id = -1;
     row.phase = warm ? Phase::Warmup : Phase::Measured;
-    row.backend = Backend::Cpu;
-    row.metrics = measured_metrics(spec, traffic, windows[static_cast<std::size_t>(rep)], merged);
+    row.backend = on_gpu ? Backend::Vulkan : Backend::Cpu;
+    row.metrics = on_gpu ? gpu_metrics(spec, traffic, gpu_pass.reps[static_cast<std::size_t>(rep)], ws)
+                         : measured_metrics(spec, traffic,
+                                            windows[static_cast<std::size_t>(rep)], merged);
     outcome.records.push_back(row);
     if (!warm) last_measured = merged;
   }
@@ -470,7 +561,8 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
     // Read-only operations are verified on every measured repetition (a checksum
     // that drifts between repetitions is itself a finding); here the last measured
     // repetition is compared buffer-by-buffer as well.
-    mismatch = compare_outcomes(spec, last_measured, reference, ws);
+    mismatch = on_gpu ? verify_gpu_against_reference(spec, ws, gpu_pass.checksum, reference)
+                      : compare_outcomes(spec, last_measured, reference, ws);
   }
   const double verify_ms = verify_timer.elapsed_s() * 1e3;
   outcome.kv.reference_result = spec.validate ? (mismatch.empty() ? "match" : mismatch) : "disabled";

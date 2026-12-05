@@ -34,6 +34,7 @@ struct CliOptions {
   bool kv_force = false;
 
   // KV sweeps (M4.4)
+  Backend kv_backend = Backend::Cpu;
   bool kv_sweep = false;
   std::vector<std::uint64_t> kv_sweep_tokens;
   std::vector<double> kv_sweep_selectivity;

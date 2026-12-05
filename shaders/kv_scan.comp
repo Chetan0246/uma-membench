@@ -1,0 +1,38 @@
+#version 450
+// kv_scan: XOR fold over the whole pool, matching src/kv/kv_ops.cpp exactly.
+//
+// One workgroup reduces its strided slice in shared memory, then XORs the result into a
+// single word. Because XOR is associative and commutative, the total equals the CPU fold
+// over every element's bit pattern regardless of workgroup count or order. FP16 storage
+// is handled per 16-bit half (a uint32 word holds two halves), which is what the CPU
+// reference does, so the two agree bitwise.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Data { uint data[]; };
+layout(std430, binding = 1) buffer Result { uint result[]; };
+
+layout(push_constant) uniform Params {
+  uint word_count;  // 32-bit words in the region
+  uint fp16;        // 1 => treat each word as two binary16 halves
+} params;
+
+shared uint group_acc;
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u) group_acc = 0u;
+  barrier();
+
+  uint local = 0u;
+  const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint i = gl_GlobalInvocationID.x; i < params.word_count; i += stride) {
+    const uint word = data[i];
+    if (params.fp16 == 1u) {
+      local ^= (word & 0xFFFFu) ^ (word >> 16);  // both halves, zero-extended
+    } else {
+      local ^= word;
+    }
+  }
+  atomicXor(group_acc, local);
+  barrier();
+  if (gl_LocalInvocationIndex == 0u) atomicXor(result[0], group_acc);
+}

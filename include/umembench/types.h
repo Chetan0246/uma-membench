@@ -49,6 +49,15 @@ enum class Workload {
 /// True for the KV-shaped operations (a different parameter space than stride/latency).
 bool is_kv_workload(Workload w);
 
+/// How the GPU gets its data (M5.2).
+enum class GpuMemoryMode {
+  ZeroCopy,  // host-visible | device-local mapping: no copies at all (UMA)
+  Staged,    // device-local buffer + explicit H2D/D2H copies through a host staging buffer
+};
+
+std::string_view to_string(GpuMemoryMode mode);
+bool parse_gpu_memory(std::string_view text, GpuMemoryMode& out);
+
 /// Access pattern over the working set.
 enum class Pattern { Sequential, Stride, Random };
 

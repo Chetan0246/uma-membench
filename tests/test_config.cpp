@@ -23,7 +23,12 @@ TEST(size_suffixes_are_binary) {
 
 TEST(unknown_key_is_rejected_with_the_valid_list) {
   Config cfg;
-  CHECK_THROWS_CODE(apply_kv(cfg, "working-set", "1MiB"), ErrorCode::Config);
+  // Dashes are accepted since M5.2 (`--gpu-memory` == `gpu_memory`), so an unknown key is
+  // what must be rejected.
+  CHECK_THROWS_CODE(apply_kv(cfg, "not-a-key", "1MiB"), ErrorCode::Config);
+  Config dashed;
+  apply_kv(dashed, "working-set", "1MiB");
+  CHECK(dashed.working_set_bytes == (1ull << 20));  // dashes normalise to underscores
   bool listed = false;
   try {
     apply_kv(cfg, "nonsense", "1");

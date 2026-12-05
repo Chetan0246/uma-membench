@@ -84,6 +84,11 @@ struct GpuProbe {
   bool timestamp_supported = false;
   float timestamp_period_ns = 0.0f;
   std::uint32_t timestamp_valid_bits = 0;
+  // Memory path actually used for the measured buffer (M5.2), so a staged run can never be
+  // mistaken for a zero-copy one.
+  std::string memory_mode = "zero-copy";
+  std::string memory_type_flags;   // e.g. "DEVICE_LOCAL|HOST_VISIBLE"
+  std::uint32_t heap_index = 0;
   std::string api_version;
   std::uint32_t vendor_id = 0;
   std::uint32_t device_id = 0;

@@ -1,0 +1,41 @@
+#version 450
+// kv_compact: gather plus metadata-table compaction.
+// Two entry points are not used; instead the same shader compacts KV words in binding 0/1
+// and (when j is the flags word) marks the compacted flag, so one dispatch covers both the
+// KV data and the 16 B metadata records. Traffic = 2*k*block_bytes + 2*k*16 B.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+layout(std430, binding = 2) readonly buffer Sel { uint sel[]; };
+layout(std430, binding = 3) readonly buffer MetaIn { uint meta_in[]; };
+layout(std430, binding = 4) writeonly buffer MetaOut { uint meta_out[]; };
+
+layout(push_constant) uniform Params {
+  uint block_words;
+  uint k;
+} params;
+
+// Metadata record layout (matches include/umembench/kv.h): w0 = score f32 bits,
+// w1 = token_count | flags << 16, w2 = reserved, w3 unused. Flag bit 1 = compacted.
+const uint kMetaWords = 4u;
+const uint kFlagCompactedShift = 16u;  // flags word starts at byte 6
+const uint kFlagCompacted = 0x0002u;   // must match kv.h kFlagCompacted
+
+void main() {
+  const uint idx = gl_GlobalInvocationID.x;
+  const uint kv_words = params.k * params.block_words;
+  if (idx < kv_words) {
+    const uint block = idx / params.block_words;
+    const uint offset = idx % params.block_words;
+    dst[idx] = src[sel[block] * params.block_words + offset];
+    return;
+  }
+  const uint meta_idx = idx - kv_words;
+  if (meta_idx >= params.k * kMetaWords) return;
+  const uint block = meta_idx / kMetaWords;
+  const uint word = meta_idx % kMetaWords;
+  uint value = meta_in[sel[block] * kMetaWords + word];
+  if (word == 1u) value |= (kFlagCompacted << kFlagCompactedShift);
+  meta_out[meta_idx] = value;
+}

@@ -359,6 +359,9 @@ void write_metadata(std::ostream& out, const Config& cfg, const HardwareSnapshot
   j.field_bool("timestamp_supported", outcome.gpu.timestamp_supported);
   j.field_num("timestamp_period_ns", outcome.gpu.timestamp_period_ns);
   j.field_uint("timestamp_valid_bits", outcome.gpu.timestamp_valid_bits);
+  j.field_str("memory_mode", outcome.gpu.memory_mode);
+  j.field_str("memory_type_flags", outcome.gpu.memory_type_flags);
+  j.field_uint("heap_index", outcome.gpu.heap_index);
   j.field_int("selected_index", outcome.gpu.selected_index);
   j.field_uint("largest_heap_bytes", outcome.gpu.largest_heap_bytes);
   j.field_bool("device_local_host_visible", outcome.gpu.device_local_host_visible);

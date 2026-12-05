@@ -279,6 +279,10 @@ struct Session {
   VkDescriptorSet desc_set = VK_NULL_HANDLE;
   VkBuffer src = VK_NULL_HANDLE;
   VkDeviceMemory src_mem = VK_NULL_HANDLE;
+  VkBuffer staging = VK_NULL_HANDLE;        // host -> device (staged mode)
+  VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+  VkBuffer sink_staging = VK_NULL_HANDLE;   // device -> host (staged mode)
+  VkDeviceMemory sink_staging_mem = VK_NULL_HANDLE;
   VkBuffer sink = VK_NULL_HANDLE;
   VkDeviceMemory sink_mem = VK_NULL_HANDLE;
   VkBuffer order = VK_NULL_HANDLE;          // permutation index buffer (random_read)
@@ -293,6 +297,10 @@ struct Session {
       if (query_pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, query_pool, nullptr);
       if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
       if (src != VK_NULL_HANDLE) vkDestroyBuffer(device, src, nullptr);
+      if (staging != VK_NULL_HANDLE) vkDestroyBuffer(device, staging, nullptr);
+      if (sink_staging != VK_NULL_HANDLE) vkDestroyBuffer(device, sink_staging, nullptr);
+      if (staging_mem != VK_NULL_HANDLE) vkFreeMemory(device, staging_mem, nullptr);
+      if (sink_staging_mem != VK_NULL_HANDLE) vkFreeMemory(device, sink_staging_mem, nullptr);
       if (sink != VK_NULL_HANDLE) vkDestroyBuffer(device, sink, nullptr);
       if (order != VK_NULL_HANDLE) vkDestroyBuffer(device, order, nullptr);
       if (src_mem != VK_NULL_HANDLE) vkFreeMemory(device, src_mem, nullptr);
@@ -415,10 +423,17 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   if (!select_device(s.instance, cfg, &probe, &physical, &family)) {
     throw Error(ErrorCode::BackendUnavailable, probe.reason);
   }
-  if (!probe.device_local_host_visible) {
+  const bool staged = (cfg.gpu_memory == GpuMemoryMode::Staged);
+  probe.memory_mode = std::string(to_string(cfg.gpu_memory));
+  // Publish what this run actually used; the runner's probe ran before any memory was
+  // chosen, so without this the metadata would claim the default mode.
+  const auto publish = [&spec, &probe]() {
+    if (spec.gpu != nullptr) *spec.gpu = probe;
+  };
+  if (!staged && !probe.device_local_host_visible) {
     throw Error(ErrorCode::BackendUnavailable,
-                "device has no DEVICE_LOCAL|HOST_VISIBLE memory type; the zero-copy UMA path is "
-                "unavailable and staged copies are not implemented in this skeleton");
+                "device has no DEVICE_LOCAL|HOST_VISIBLE memory type, so the zero-copy path is "
+                "unavailable; rerun with --gpu-memory staged");
   }
 
   const float priority = 1.0f;
@@ -448,9 +463,11 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     VkQueryPoolCreateInfo query_info{};
     query_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    query_info.queryCount = 2;  // q0 before the dispatch, q1 after it
+    // zero-copy: q0/q1 bracket the dispatch. staged: q0/q1 bracket H2D, q1/q2 the dispatch,
+    // q2/q3 the D2H copy, so transfers and kernel time are separable.
+    query_info.queryCount = staged ? 4u : 2u;
     check(vkCreateQueryPool(s.device, &query_info, nullptr, &s.query_pool), "vkCreateQueryPool");
-    s.query_count = 2;
+    s.query_count = staged ? 4u : 2u;
   }
 
   // ---- buffers ----------------------------------------------------------
@@ -458,8 +475,31 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   const std::uint64_t stride_words = cfg.stride_bytes / 4;
   const std::uint64_t node_count = cfg.working_set_bytes / cfg.stride_bytes;
 
-  const std::uint32_t mem_type = find_memory_type(
-      mem, 0xFFFFFFFFu, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+  // Memory types. Zero-copy needs DEVICE_LOCAL|HOST_VISIBLE (one UMA mapping); staged needs
+  // a pure device-local buffer plus a host-coherent staging buffer, and the copies between
+  // them are timed. Both are recorded so a staged run is never mistaken for a zero-copy one.
+  const VkMemoryPropertyFlags device_flags =
+      staged ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+             : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+  const std::uint32_t mem_type = find_memory_type(mem, 0xFFFFFFFFu, device_flags);
+  std::uint32_t staging_type = mem_type;
+  if (staged) {
+    staging_type = find_memory_type(mem, 0xFFFFFFFFu,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
+  {
+    std::string flags;
+    const VkMemoryPropertyFlags f = mem.memoryTypes[mem_type].propertyFlags;
+    if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) flags += "DEVICE_LOCAL|";
+    if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) flags += "HOST_VISIBLE|";
+    if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) flags += "HOST_COHERENT|";
+    if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) flags += "HOST_CACHED|";
+    if (!flags.empty()) flags.pop_back();
+    probe.memory_type_flags = flags;
+    probe.heap_index = mem.memoryTypes[mem_type].heapIndex;
+  }
+  publish();
   // Host visibility is not coherence. On a non-coherent memory type the host must
   // flush after writing and invalidate before reading, or the GPU may read stale
   // data (and a "successful" fold verification may be validating nothing).
@@ -492,7 +532,8 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   VkBufferCreateInfo buffer_info{};
   buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   buffer_info.size = bytes;
-  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      (staged ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0u);
   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   check(vkCreateBuffer(s.device, &buffer_info, nullptr, &s.src), "vkCreateBuffer(src)");
 
@@ -505,8 +546,40 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   check(vkAllocateMemory(s.device, &alloc, nullptr, &s.src_mem), "vkAllocateMemory(src)");
   check(vkBindBufferMemory(s.device, s.src, s.src_mem, 0), "vkBindBufferMemory(src)");
 
+  // Staged mode: host-coherent staging buffers and the copies that connect them.
+  if (staged) {
+    VkBufferCreateInfo up_info = buffer_info;
+    up_info.size = bytes;
+    up_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    check(vkCreateBuffer(s.device, &up_info, nullptr, &s.staging), "vkCreateBuffer(staging)");
+    VkMemoryRequirements up_req{};
+    vkGetBufferMemoryRequirements(s.device, s.staging, &up_req);
+    VkMemoryAllocateInfo up_alloc{};
+    up_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    up_alloc.allocationSize = up_req.size;
+    up_alloc.memoryTypeIndex = staging_type;
+    check(vkAllocateMemory(s.device, &up_alloc, nullptr, &s.staging_mem), "vkAllocateMemory(staging)");
+    check(vkBindBufferMemory(s.device, s.staging, s.staging_mem, 0), "vkBindBufferMemory(staging)");
+
+    VkBufferCreateInfo down_info = buffer_info;
+    down_info.size = 16;
+    down_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    check(vkCreateBuffer(s.device, &down_info, nullptr, &s.sink_staging),
+          "vkCreateBuffer(sink_staging)");
+    VkMemoryRequirements down_req{};
+    vkGetBufferMemoryRequirements(s.device, s.sink_staging, &down_req);
+    VkMemoryAllocateInfo down_alloc = up_alloc;
+    down_alloc.allocationSize = down_req.size;
+    check(vkAllocateMemory(s.device, &down_alloc, nullptr, &s.sink_staging_mem),
+          "vkAllocateMemory(sink_staging)");
+    check(vkBindBufferMemory(s.device, s.sink_staging, s.sink_staging_mem, 0),
+          "vkBindBufferMemory(sink_staging)");
+  }
+
   VkBufferCreateInfo sink_info = buffer_info;
   sink_info.size = 16;
+  sink_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    (staged ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
   check(vkCreateBuffer(s.device, &sink_info, nullptr, &s.sink), "vkCreateBuffer(sink)");
   VkMemoryRequirements sink_req{};
   vkGetBufferMemoryRequirements(s.device, s.sink, &sink_req);
@@ -518,9 +591,15 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   const double alloc_ms = setup_timer.elapsed_s() * 1e3;
   const ScopedTimer init_timer;
 
-  // ---- zero-copy fill from the host (this is the UMA property under test) --
+  // ---- host fill -------------------------------------------------------
+  // Zero-copy: write straight into the device-visible mapping (the UMA property under
+  // test). Staged: write into a separate host staging buffer; the H2D copy is what the
+  // run is measuring, so it happens inside every repetition, not here.
+  VkDeviceMemory fill_mem = staged ? s.staging_mem : s.src_mem;
+  const bool fill_coherent = staged ? true : coherent;  // staging is HOST_COHERENT by selection
   void* mapped = nullptr;
-  check(vkMapMemory(s.device, s.src_mem, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory(src)");
+  check(vkMapMemory(s.device, fill_mem, 0, VK_WHOLE_SIZE, 0, &mapped),
+        staged ? "vkMapMemory(staging)" : "vkMapMemory(src)");
   {
     Buffer view{static_cast<std::byte*>(mapped), static_cast<std::size_t>(bytes), false, false};
     fill_words(view, cfg.stride_bytes, cfg.seed);
@@ -528,8 +607,8 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   const std::uint32_t expected = xor_fold(
       Buffer{static_cast<std::byte*>(mapped), static_cast<std::size_t>(bytes), false, false},
       cfg.stride_bytes);
-  if (!coherent) flush_range(s.src_mem);  // host writes -> GPU visibility
-  vkUnmapMemory(s.device, s.src_mem);
+  if (!fill_coherent) flush_range(fill_mem);  // host writes -> GPU visibility
+  vkUnmapMemory(s.device, fill_mem);
 
   // ---- permutation index buffer (random_read only) -----------------------
   VkDeviceSize order_bytes = 0;
@@ -549,7 +628,7 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     check(vkBindBufferMemory(s.device, s.order, s.order_mem, 0), "vkBindBufferMemory(order)");
 
     void* order_map = nullptr;
-    check(vkMapMemory(s.device, s.order_mem, 0, VK_WHOLE_SIZE, 0, &order_map),
+    check(vkMapMemory(s.device, staged ? s.order_mem : s.order_mem, 0, VK_WHOLE_SIZE, 0, &order_map),
           "vkMapMemory(order)");
     const Permutation perm = build_permutation(node_count, cfg.seed);
     std::memcpy(order_map, perm.order.data(), static_cast<std::size_t>(order_bytes));
@@ -674,13 +753,43 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
                                           items_per_invocation};
   vkCmdPushConstants(s.cmd, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
                      push_constants);
+  const auto barrier = [&s](VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                            VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    VkMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
+    vkCmdPipelineBarrier(s.cmd, src_stage, dst_stage, 0, 1, &b, 0, nullptr, 0, nullptr);
+  };
+
   if (timed) {
-    vkCmdResetQueryPool(s.cmd, s.query_pool, 0, 2);
+    vkCmdResetQueryPool(s.cmd, s.query_pool, 0, staged ? 4u : 2u);
     vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.query_pool, 0);
+  }
+  if (staged) {
+    VkBufferCopy region{};
+    region.size = bytes;
+    vkCmdCopyBuffer(s.cmd, s.staging, s.src, 1, &region);
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    if (timed) vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.query_pool, 1);
   }
   vkCmdDispatch(s.cmd, (invocations + kLocalSizeX - 1) / kLocalSizeX, 1, 1);
   if (timed) {
-    vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query_pool, 1);
+    // staged: q2 closes the dispatch; zero-copy: q1 does.
+    vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query_pool,
+                        staged ? 2u : 1u);
+  }
+  if (staged) {
+    // The dispatch wrote the sink with an atomic; the copy must not read it before the
+    // shader finished, or the host verifies a stale value (this actually happened: the
+    // fold came back as 0).
+    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy sink_region{};
+    sink_region.size = 16;
+    vkCmdCopyBuffer(s.cmd, s.sink, s.sink_staging, 1, &sink_region);
+    if (timed) vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query_pool, 3);
   }
   check(vkEndCommandBuffer(s.cmd), "vkEndCommandBuffer");
 
@@ -700,25 +809,38 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
 
   /// Reads q0/q1 and returns the dispatch time in milliseconds. Timestamps are read only
   /// after the fence signalled, so both values are final.
-  const auto kernel_ms_from_queries = [&]() -> double {
-    if (!timed) return -1.0;
-    std::uint64_t stamps[2] = {0, 0};
-    check(vkGetQueryPoolResults(s.device, s.query_pool, 0, 2, sizeof(stamps), stamps,
+  const auto to_ms = [&](std::uint64_t ticks) {
+    return static_cast<double>(ticks) * static_cast<double>(probe.timestamp_period_ns) * 1e-6;
+  };
+  /// Reads all timestamps and returns (kernel_ms, transfer_ms); (-1, -1) when untimed.
+  const auto timings_from_queries = [&]() -> std::pair<double, double> {
+    if (!timed) return {-1.0, -1.0};
+    std::uint64_t stamps[4] = {0, 0, 0, 0};
+    check(vkGetQueryPoolResults(s.device, s.query_pool, 0, staged ? 4u : 2u,
+                                sizeof(std::uint64_t) * (staged ? 4u : 2u), stamps,
                                 sizeof(std::uint64_t),
                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
           "vkGetQueryPoolResults");
-    const std::uint64_t delta = (stamps[1] - stamps[0]) & timestamp_mask;
-    return static_cast<double>(delta) * static_cast<double>(probe.timestamp_period_ns) * 1e-6;
+    if (staged) {
+      const std::uint64_t h2d = (stamps[1] - stamps[0]) & timestamp_mask;
+      const std::uint64_t kernel = (stamps[2] - stamps[1]) & timestamp_mask;
+      const std::uint64_t d2h = (stamps[3] - stamps[2]) & timestamp_mask;
+      return {to_ms(kernel), to_ms(h2d + d2h)};
+    }
+    return {to_ms((stamps[1] - stamps[0]) & timestamp_mask), 0.0};
   };
 
   // ---- verification: GPU fold must equal the host-computed fold ----------
   // (the empty-dispatch calibration kernel computes nothing, so there is no fold to check)
   const ScopedTimer verify_timer;
   void* sink_map = nullptr;
-  check(vkMapMemory(s.device, s.sink_mem, 0, VK_WHOLE_SIZE, 0, &sink_map), "vkMapMemory(sink)");
+  const VkDeviceMemory sink_read_mem = staged ? s.sink_staging_mem : s.sink_mem;
+  check(vkMapMemory(s.device, sink_read_mem, 0, VK_WHOLE_SIZE, 0, &sink_map),
+        "vkMapMemory(sink)");
   std::uint32_t gpu_value = 0;
   dispatch_once();
-  if (!coherent) invalidate_range(s.sink_mem);  // GPU writes -> host visibility
+  if (!staged && !coherent) invalidate_range(s.sink_mem);  // GPU writes -> host visibility
+  if (staged) invalidate_range(s.sink_staging_mem);
   std::memcpy(&gpu_value, sink_map, sizeof(gpu_value));
   if (!is_empty && gpu_value != expected) {
     char msg[256];
@@ -778,8 +900,7 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     const auto t1 = SteadyClock::now();
     // e2e_ms spans vkQueueSubmit -> fence signal, i.e. everything the caller waits for.
     const double e2e_ms = seconds_between(t0, t1) * 1e3;
-    const double kernel_ms = kernel_ms_from_queries();
-    const double transfer_ms = 0.0;  // zero-copy: no staging copies to time
+    const auto [kernel_ms, transfer_ms] = timings_from_queries();
     const double overhead_ms =
         kernel_ms >= 0.0 ? std::max(0.0, e2e_ms - kernel_ms) : -1.0;
 

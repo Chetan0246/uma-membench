@@ -91,7 +91,7 @@ std::uint64_t required_memory_bytes(const Config& cfg) {
 std::vector<std::string_view> valid_keys() {
   return {"name",       "experiment_id", "out",     "backend",   "workload",
           "pattern",    "working_set",   "stride",  "threads",   "warmup",
-          "repetitions", "seed",         "max_size", "accumulators", "pin", "vulkan_device",
+          "repetitions", "seed",         "max_size", "accumulators", "pin", "gpu_memory", "vulkan_device",
           "allow_software_vulkan", "force"};
 }
 
@@ -147,7 +147,9 @@ std::string human_bytes(std::uint64_t bytes) {
 }
 
 void apply_kv(Config& cfg, std::string_view key_in, std::string_view value_in) {
-  const std::string key = lower(trim(key_in));
+  std::string key = lower(trim(key_in));
+  // Accept the CLI spelling: `--gpu-memory` and `gpu_memory` are the same key.
+  std::replace(key.begin(), key.end(), '-', '_');
   const std::string value = trim(value_in);
   if (key.empty()) throw Error(ErrorCode::Config, "empty config key");
 
@@ -197,6 +199,11 @@ void apply_kv(Config& cfg, std::string_view key_in, std::string_view value_in) {
     if (!parse_pin_policy(value, cfg.pin)) {
       throw Error(ErrorCode::Config,
                   "pin must be none|physical|compact, got '" + value + "'");
+    }
+  } else if (key == "gpu_memory") {
+    if (!parse_gpu_memory(value, cfg.gpu_memory)) {
+      throw Error(ErrorCode::Config,
+                  "gpu_memory must be zero-copy|staged, got '" + value + "'");
     }
   } else if (key == "vulkan_device") {
     cfg.vulkan_device_index = to_int(value, key);
@@ -268,10 +275,14 @@ void validate(Config& cfg) {
     }
     cfg.stride_bytes = kAccessWidthBytes;
   } else {
-    if (cfg.stride_bytes < kAccessWidthBytes || cfg.stride_bytes % kAccessWidthBytes != 0) {
+    // The CPU counts 8-byte elements; the Vulkan kernel reads one 32-bit word per node, so
+    // a 4-byte stride is meaningful on the GPU (it is how a coalesced peak is measured).
+    const std::uint64_t min_stride =
+        (cfg.backend == Backend::Vulkan) ? 4 : kAccessWidthBytes;
+    if (cfg.stride_bytes < min_stride || cfg.stride_bytes % min_stride != 0) {
       throw Error(ErrorCode::Config,
-                  "stride must be a multiple of " + std::to_string(kAccessWidthBytes) +
-                      " bytes, got " + std::to_string(cfg.stride_bytes));
+                  "stride must be a multiple of " + std::to_string(min_stride) +
+                      " bytes for this backend, got " + std::to_string(cfg.stride_bytes));
     }
     if (cfg.working_set_bytes % cfg.stride_bytes != 0) {
       throw Error(ErrorCode::Config,

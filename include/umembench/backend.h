@@ -47,6 +47,11 @@ struct RunSpec {
   std::function<void()>* gate_warmup = nullptr;
   std::function<void()>* gate_measured = nullptr;
 
+  /// Out-parameter: GPU capability details discovered by the run (memory mode, memory
+  /// type flags, heap index, timestamp support). The runner seeds this with its own
+  /// probe, so a backend only has to overwrite what it learned.
+  GpuProbe* gpu = nullptr;
+
   /// Out-parameter: where the worker threads actually ran. A backend must fill this when
   /// affinity was requested, so the metadata can show requested vs observed CPUs.
   PinReport* pin = nullptr;

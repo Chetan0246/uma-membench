@@ -1,0 +1,91 @@
+#version 450
+// kv_quant: per-block symmetric INT8 quantize + dequantize round trip.
+//
+// Matches src/kv/kv_math.cpp quantize_dequantize_block: scale = absmax / 127 (float32),
+// q = round(v / scale) clamped to [-127, 127] with halves rounded *away from zero* (the
+// CPU uses std::lround; GLSL round() is implementation-defined for .5, so it is emulated
+// with sign(x) * floor(|x| + 0.5)), and out = q * scale. Both the packed int8 buffer and
+// the float32 dequantized output are written so the oracle can check the exact
+// intermediate.
+//
+// One workgroup per block: absmax via shared-memory reduction, then each invocation packs
+// four int8 values into one output word.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 1) writeonly buffer Quant { uint quant[]; };   // 4 x int8 per word
+layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 3) readonly buffer Sel { uint sel[]; };  // selected block ids
+
+layout(push_constant) uniform Params {
+  uint block_words;
+  uint fp16;
+} params;
+
+shared float partial[256];
+shared float block_scale;
+shared uint source_block;   // block index named by the selection for this workgroup
+
+float elem_at(uint element) {
+  // element index within the block; FP16 packs two elements per word
+  if (params.fp16 == 1u) {
+    const uint word = src[source_block * params.block_words + (element >> 1u)];
+    const vec2 v = unpackHalf2x16(word);
+    return ((element & 1u) == 0u) ? v.x : v.y;
+  }
+  return uintBitsToFloat(src[source_block * params.block_words + element]);
+}
+
+int quantize_one(float v, float scale) {
+  if (scale == 0.0) return 0;
+  float s = v / scale;
+  float r = (s >= 0.0) ? floor(s + 0.5) : ceil(s - 0.5);  // round half away from zero
+  int q = int(r);
+  return clamp(q, -127, 127);
+}
+
+// Workgroup i owns selection position i: it reads the block named by sel[i] and writes the
+// i-th slot of the outputs, which is exactly what the CPU path does
+// (quant_out + i * elements_per_block).
+void main() {
+  const uint block = gl_WorkGroupID.x;          // position in the selection
+  if (gl_LocalInvocationIndex == 0u) source_block = sel[block];
+  barrier();
+  const uint elements = params.block_words * ((params.fp16 == 1u) ? 2u : 1u);
+
+  float absmax = 0.0;
+  for (uint j = gl_LocalInvocationID.x; j < params.block_words; j += gl_WorkGroupSize.x) {
+    const uint word = src[source_block * params.block_words + j];
+    if (params.fp16 == 1u) {
+      const vec2 v = unpackHalf2x16(word);
+      absmax = max(absmax, max(abs(v.x), abs(v.y)));
+    } else {
+      absmax = max(absmax, abs(uintBitsToFloat(word)));
+    }
+  }
+  partial[gl_LocalInvocationID.x] = absmax;
+  barrier();
+  for (uint s = gl_WorkGroupSize.x / 2u; s > 0u; s >>= 1) {
+    if (gl_LocalInvocationID.x < s) {
+      partial[gl_LocalInvocationID.x] = max(partial[gl_LocalInvocationID.x],
+                                            partial[gl_LocalInvocationID.x + s]);
+    }
+    barrier();
+  }
+  if (gl_LocalInvocationID.x == 0u) block_scale = partial[0] / 127.0;
+  barrier();
+  const float scale = block_scale;
+
+  const uint out_words = elements / 4u;
+  for (uint w = gl_LocalInvocationID.x; w < out_words; w += gl_WorkGroupSize.x) {
+    uint packed = 0u;
+    for (uint t = 0u; t < 4u; ++t) {
+      const uint element = w * 4u + t;
+      const float v = elem_at(element);
+      const int q = quantize_one(v, scale);
+      outv[block * elements + element] = float(q) * scale;
+      packed |= (uint(q) & 0xFFu) << (t * 8u);
+    }
+    quant[block * out_words + w] = packed;
+  }
+}
