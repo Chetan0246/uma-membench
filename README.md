@@ -9,7 +9,9 @@ worthless.** Every run records its hardware, its build flags, its exact configur
 count, every repetition, the derived statistics — and refuses to report anything if its own
 correctness check fails.
 
-**Status: M4 complete; M5 partial (device-side GPU timing; see docs/roadmap.md).** Eight CPU workloads, working-set sweeps, per-run verification, and
+**Status: M4 and M5 complete.** CPU/GPU timing split, zero-copy and staged GPU memory
+paths, five verified Vulkan KV kernels, and a measured GPU roofline; see docs/roadmap.md for the
+gate outcome and its honest caveats. Eight CPU workloads, working-set sweeps, per-run verification, and
 concurrent CPU + integrated-GPU conditions with baselines, randomised ordering, cooldown, measured
 clocks/thermals and derived slowdown/interference ratios, and a KV-shaped workload module (scan,
 scoring, top-k, gather, compaction, quantize/dequantize, metadata traversal) over configurable
@@ -50,6 +52,11 @@ ctest --test-dir build --output-on-failure      # ~2 s
 ./build/uma-bench kv --profile experiments/kv_profiles/llama3_8b_4k.json --op gather --threads 8
 ./build/uma-bench kv --op scan --tokens 4096 --layers 32 --kv-heads 8 --head-dim 128 \
     --dtype fp16 --block-tokens 16 --threads 8 --pin physical --out results/kv
+
+# GPU KV kernels (oracle-verified) and the memory-path / roofline calibration
+./build/uma-bench kv --backend vulkan --gpu-memory zero-copy \
+    --profile experiments/kv_profiles/llama3_8b_4k.json --op scan --out results/gpu-scan
+./scripts/gpu_baseline.sh ./build/uma-bench results/gpu_baseline
 
 # KV size x selectivity sweep (pinned, FP16 decode path recorded per run)
 ./build/uma-bench kv --profile experiments/kv_profiles/llama3_8b_4k.json --op gather \

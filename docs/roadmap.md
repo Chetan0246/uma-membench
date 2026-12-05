@@ -100,7 +100,7 @@ Gate evidence: `ctest` 117 cases (was 101) + analysis pipeline; disassembly show
 `vcvtph2ps %ymm` and a `vfmadd` in the scoring loop; scalar and F16C modes each validate against
 their reference (5.62 vs 23.64 GB/s on the 256 MiB profile with `--pin physical`).
 
-## M5 — Vulkan KV kernels, dispatch split & GPU roofline (**partial**)
+## M5 — Vulkan KV kernels, dispatch split & GPU roofline (done)
 
 Implemented and verified:
 
@@ -187,6 +187,10 @@ Findings (documented in `docs/kv_workload_model.md` §9–11):
 | 2.10 | GPU-side concurrency within a stream | several queues / dispatch sizes instead of one queue, to test whether the GPU-side interference scales with occupancy |
 | 4.7 | ~~Vectorized FP16 conversion~~ | done in M4.2 (`--fp16-conv f16c`, 5.6 → 23.6 GB/s) |
 | 4.8 | Real KV traces | validate the synthetic model against a recorded attention access pattern before any claim about real-model behaviour |
+| 6.1 | Dedicated peak-bandwidth kernel | `B_gpu_peak` is currently the fastest coalesced read we can build (which is `kv_scan`), so the "75 % of peak" check is circular; a pure copy/read kernel would make it a real fraction |
+| 6.2 | GPU topk/metadata | refused by design in M5 (latency/metadata bound); would need a documented, oracle-verified reference shader first |
+| 6.3 | FLOP-peak calibration | no FMA micro-shader yet, so the roofline's compute term is reported unavailable rather than estimated |
+| 6.4 | Submit-cost model | `dispatch_overhead_ms` grows with dispatch size (0.06–0.38 ms here); a per-size calibration would replace the single `T_dispatch_min` floor |
 | 5.2 | Warn below 5 measured repetitions | audit 13.1: `repetitions >= 2` currently passes; a stdev from two samples is not a spread |
 | 5.3 | Index-mixed KV fold | audit 10.3: strengthens `scan`/`metadata` verification against a slot visited twice |
 | 5.4 | Exact aggregate chase latency | audit 2.1: divide by the maximum per-thread hop count |
