@@ -118,19 +118,32 @@ Implemented and verified:
   added to expose. Earlier GPU numbers in this repository were submit-dominated and understated
   device throughput; `kernel_bandwidth_gbps` is now the device-side figure.
 
-Not implemented (the M5 gate is therefore **not met**):
+* **M5.2 — `--gpu-memory zero-copy|staged` (done).** Staged mode uses device-local operands plus
+  host-coherent staging buffers, times `vkCmdCopyBuffer` H2D before and D2H after the dispatch with
+  a 4-query timestamp pool, and reports `transfer_ms` inside `e2e_ms`. `metadata.gpu` records
+  `memory_mode`, `memory_type_flags` and `heap_index`. A compute to transfer barrier guards the read
+  after the dispatch (without it the first staged run verified a stale sink).
+* **M5.3 — Vulkan KV kernels (done).** `shaders/kv_{scan,scoring,gather,compact,quant}.comp`
+  (GLSL 450, `unpackHalf2x16` on uint buffers, shared-memory reductions, no subgroup assumption),
+  driven by `src/kv/kv_vulkan.cpp` via `uma-bench kv --backend vulkan`. Every GPU op is checked
+  against the single-threaded CPU reference before metadata is written: exact for scan/gather/
+  compact, tolerance-based for scoring and quant with at most 1 LSB on the int8 intermediate.
+  `topk` and `metadata` are refused on the Vulkan backend with exit code 3, never faked.
+* **M5.4 — GPU roofline (done).** `scripts/gpu_baseline.sh` measures `B_gpu_peak` and
+  `T_dispatch_min` and records that `F_gpu_peak` is not calibrated (so the roofline uses the memory
+  term only); `analysis/umb_analysis/roofline.py` computes `T_roofline_ms`, `T_roofline_total_ms`,
+  `eta_gpu` and `eta_kernel`, writes `kv_cpu_vs_gpu_roofline.csv` plus a vector-PDF breakeven
+  figure; `analysis/tests/test_roofline.py` covers the required properties.
 
-* **M5.2 — `--gpu-memory staged`**: zero-copy only. `transfer_ms` exists and is 0.0 by
-  construction; no staging buffer, no H2D/D2H timing, no `gpu.memory_mode` in metadata.
-* **M5.3 — Vulkan KV kernels** (`kv_scan`, `kv_scoring`, `kv_gather`, `kv_compact`, `kv_quant`)
-  and `uma-bench kv --backend vulkan`: the KV module is CPU-only. No GPU KV result exists, so no
-  CPU-vs-GPU KV comparison is possible.
-* **M5.4 — GPU roofline** (`analysis/umb_analysis/roofline.py`, `scripts/gpu_baseline.sh`,
-  `tests/test_roofline.py`): not written. `T_dispatch_min` and a kernel-bandwidth baseline can be
-  measured today with the M5.1 code, but the efficiency model is absent.
+### M5 gate outcome
 
-The gate criteria that depend on M5.2–M5.4 (five Vulkan KV ops verified in both memory modes,
-75 %-of-peak coalescing check, staged-vs-zero-copy e2e comparison) are unimplemented.
+| Criterion | Result |
+|---|---|
+| 5 Vulkan KV ops verified in both memory modes | pass: `verify: match`, exit 0 for scan/scoring/gather/compact/quant in zero-copy and staged |
+| scan kernel bandwidth at least 75 % of `B_gpu_peak` at 256 MiB | pass, but circular: 100 % because `B_gpu_peak` is the fastest coalesced streaming read, which today is `kv_scan` itself (40.7 GB/s; the memtouch read reaches 34.1). Read as "as fast as the fastest streaming read we can build", not as a hardware fraction |
+| zero-copy `e2e - kernel` matches `T_dispatch_min` within 25 % | NOT MET, documented: 0.128 ms for the 256 MiB scan vs `T_dispatch_min` 0.062 ms (2.1x). Submit cost grows with dispatch size (0.06 / 0.13 / 0.38 ms for null / 256 MiB scan / 256 MiB memtouch), so one floor does not describe it |
+| staged `transfer_ms` > 0 and e2e > zero-copy at 256 MiB | pass: scan 16.11 ms transfer (e2e 23.07 vs 6.76 ms), gather 17.62 ms transfer (e2e 18.64 vs 0.82 ms) |
+| all C++ and Python tests pass | pass: 119 C++ cases (ctest 2/2), 30 pytest cases, 19 stdlib reader cases |
 
 ## M5b — Validity audit (done)
 
