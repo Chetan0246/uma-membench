@@ -47,6 +47,7 @@ std::string_view to_string(Workload v) {
     case Workload::KvCopyCompact: return "kv_copy_compact";
     case Workload::KvQuantDequant: return "kv_quant_dequant";
     case Workload::KvMetadataTraversal: return "kv_metadata_traversal";
+    case Workload::GpuEmptyDispatch: return "gpu_empty_dispatch";
   }
   return "unknown";
 }
@@ -69,6 +70,7 @@ std::string_view cli_name(Workload v) {
     case Workload::KvCopyCompact: return "kv-copy-compact";
     case Workload::KvQuantDequant: return "kv-quant-dequant";
     case Workload::KvMetadataTraversal: return "kv-metadata-traversal";
+    case Workload::GpuEmptyDispatch: return "empty-dispatch";
   }
   return "unknown";
 }
@@ -157,6 +159,10 @@ bool parse_workload(std::string_view s, Workload& out) {
   }
   if (v == "kv_metadata_traversal" || v == "kv_metadata" || v == "metadata") {
     out = Workload::KvMetadataTraversal;
+    return true;
+  }
+  if (v == "empty_dispatch" || v == "empty-dispatch" || v == "empty") {
+    out = Workload::GpuEmptyDispatch;
     return true;
   }
   return false;
@@ -259,6 +265,7 @@ Pattern implied_pattern(Workload w) {
     case Workload::KvCopyCompact:
     case Workload::KvQuantDequant:
     case Workload::KvMetadataTraversal:
+    case Workload::GpuEmptyDispatch:
       return Pattern::Sequential;
   }
   return Pattern::Sequential;
@@ -299,6 +306,9 @@ std::string transfer_definition(Workload w) {
     case Workload::KvMetadataTraversal:
       return "KV-shaped operation: see metadata.kv.traffic.definition and "
              "docs/kv_workload_model.md §4 for the exact byte accounting.";
+    case Workload::GpuEmptyDispatch:
+      return "no bytes are transferred: this workload exists only to measure the minimum "
+             "dispatch cost (T_dispatch_min) of one workgroup.";
   }
   return "";
 }
@@ -338,6 +348,7 @@ std::uint64_t counted_bytes_per_pass(Workload w, std::uint64_t working_set_bytes
     case Workload::KvCopyCompact:
     case Workload::KvQuantDequant:
     case Workload::KvMetadataTraversal:
+    case Workload::GpuEmptyDispatch:
       return 0;
     default:
       return useful;

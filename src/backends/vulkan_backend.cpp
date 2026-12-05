@@ -43,6 +43,10 @@ const std::uint32_t kMemtouchRandomSpirv[] =
 #include "memtouch_random_spirv.inc"
     ;
 
+const std::uint32_t kNoopSpirv[] =
+#include "noop_spirv.inc"
+    ;
+
 constexpr std::uint32_t kLocalSizeX = 256;
 constexpr std::uint32_t kItemsPerInvocation = 16;
 
@@ -211,6 +215,28 @@ bool select_device(VkInstance instance, const Config& cfg, GpuProbe* probe,
   }
   probe->driver_version = std::to_string(props.driverVersion);
 
+  // Timestamp capability: without valid bits the GPU cannot time a dispatch, and the
+  // backend must say so rather than report a fabricated kernel time.
+  probe->timestamp_period_ns = props.limits.timestampPeriod;
+  std::uint32_t family_count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(*out_device, &family_count, nullptr);
+  std::vector<VkQueueFamilyProperties> families(family_count);
+  vkGetPhysicalDeviceQueueFamilyProperties(*out_device, &family_count, families.data());
+  for (std::uint32_t f = 0; f < family_count; ++f) {
+    if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+      probe->timestamp_valid_bits = families[f].timestampValidBits;
+      break;
+    }
+  }
+  probe->timestamp_supported =
+      probe->timestamp_valid_bits > 0 && probe->timestamp_period_ns > 0.0f;
+  if (!probe->timestamp_supported) {
+    probe->notes.emplace_back("timestamps unavailable (timestampValidBits=" +
+                              std::to_string(probe->timestamp_valid_bits) +
+                              ", timestampPeriod=" + std::to_string(probe->timestamp_period_ns) +
+                              "): kernel_ms will not be reported");
+  }
+
   VkPhysicalDeviceMemoryProperties mem{};
   vkGetPhysicalDeviceMemoryProperties(*out_device, &mem);
   probe->heap_count = mem.memoryHeapCount;
@@ -258,10 +284,13 @@ struct Session {
   VkBuffer order = VK_NULL_HANDLE;          // permutation index buffer (random_read)
   VkDeviceMemory order_mem = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
+  VkQueryPool query_pool = VK_NULL_HANDLE;
+  std::uint32_t query_count = 0;
 
   ~Session() {
     if (device != VK_NULL_HANDLE) {
       vkDeviceWaitIdle(device);
+      if (query_pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, query_pool, nullptr);
       if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
       if (src != VK_NULL_HANDLE) vkDestroyBuffer(device, src, nullptr);
       if (sink != VK_NULL_HANDLE) vkDestroyBuffer(device, sink, nullptr);
@@ -363,8 +392,9 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   // workload=sequential_write while running a read-fold kernel would be a silently
   // wrong result, which is exactly what this project must not do.
   const bool is_random = (cfg.workload == Workload::RandomRead);
+  const bool is_empty = (cfg.workload == Workload::GpuEmptyDispatch);
   if (cfg.workload != Workload::StridedRead && cfg.workload != Workload::SequentialRead &&
-      cfg.workload != Workload::RandomRead) {
+      cfg.workload != Workload::RandomRead && !is_empty) {
     throw Error(ErrorCode::Config,
                 std::string("backend 'vulkan' implements the read workloads only "
                             "(strided-read, sequential-read, random-read); requested '") +
@@ -409,6 +439,19 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
 
   VkPhysicalDeviceMemoryProperties mem{};
   vkGetPhysicalDeviceMemoryProperties(physical, &mem);
+
+  // ---- device-side timing (M5.1) ----------------------------------------
+  const bool timed = probe.timestamp_supported;
+  const std::uint64_t timestamp_mask =
+      probe.timestamp_valid_bits >= 64 ? ~0ull : ((1ull << probe.timestamp_valid_bits) - 1ull);
+  if (timed) {
+    VkQueryPoolCreateInfo query_info{};
+    query_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    query_info.queryCount = 2;  // q0 before the dispatch, q1 after it
+    check(vkCreateQueryPool(s.device, &query_info, nullptr, &s.query_pool), "vkCreateQueryPool");
+    s.query_count = 2;
+  }
 
   // ---- buffers ----------------------------------------------------------
   const VkDeviceSize bytes = static_cast<VkDeviceSize>(cfg.working_set_bytes);
@@ -548,8 +591,10 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
 
   VkShaderModuleCreateInfo module_info{};
   module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  module_info.codeSize = is_random ? sizeof(kMemtouchRandomSpirv) : sizeof(kMemtouchSpirv);
-  module_info.pCode = is_random ? kMemtouchRandomSpirv : kMemtouchSpirv;
+  module_info.codeSize = is_empty   ? sizeof(kNoopSpirv)
+                         : is_random ? sizeof(kMemtouchRandomSpirv)
+                                     : sizeof(kMemtouchSpirv);
+  module_info.pCode = is_empty ? kNoopSpirv : (is_random ? kMemtouchRandomSpirv : kMemtouchSpirv);
   VkShaderModule module = VK_NULL_HANDLE;
   check(vkCreateShaderModule(s.device, &module_info, nullptr, &module), "vkCreateShaderModule");
 
@@ -600,7 +645,9 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
 
   const std::uint32_t items_per_invocation = kItemsPerInvocation;
   const std::uint32_t invocations =
-      static_cast<std::uint32_t>((node_count + items_per_invocation - 1) / items_per_invocation);
+      is_empty ? 1u
+               : static_cast<std::uint32_t>((node_count + items_per_invocation - 1) /
+                                            items_per_invocation);
 
   VkCommandPoolCreateInfo cmd_pool_info{};
   cmd_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -627,7 +674,14 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
                                           items_per_invocation};
   vkCmdPushConstants(s.cmd, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
                      push_constants);
+  if (timed) {
+    vkCmdResetQueryPool(s.cmd, s.query_pool, 0, 2);
+    vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.query_pool, 0);
+  }
   vkCmdDispatch(s.cmd, (invocations + kLocalSizeX - 1) / kLocalSizeX, 1, 1);
+  if (timed) {
+    vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query_pool, 1);
+  }
   check(vkEndCommandBuffer(s.cmd), "vkEndCommandBuffer");
 
   VkFenceCreateInfo fence_info{};
@@ -644,7 +698,21 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     check(vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
   };
 
+  /// Reads q0/q1 and returns the dispatch time in milliseconds. Timestamps are read only
+  /// after the fence signalled, so both values are final.
+  const auto kernel_ms_from_queries = [&]() -> double {
+    if (!timed) return -1.0;
+    std::uint64_t stamps[2] = {0, 0};
+    check(vkGetQueryPoolResults(s.device, s.query_pool, 0, 2, sizeof(stamps), stamps,
+                                sizeof(std::uint64_t),
+                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+          "vkGetQueryPoolResults");
+    const std::uint64_t delta = (stamps[1] - stamps[0]) & timestamp_mask;
+    return static_cast<double>(delta) * static_cast<double>(probe.timestamp_period_ns) * 1e-6;
+  };
+
   // ---- verification: GPU fold must equal the host-computed fold ----------
+  // (the empty-dispatch calibration kernel computes nothing, so there is no fold to check)
   const ScopedTimer verify_timer;
   void* sink_map = nullptr;
   check(vkMapMemory(s.device, s.sink_mem, 0, VK_WHOLE_SIZE, 0, &sink_map), "vkMapMemory(sink)");
@@ -652,7 +720,7 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   dispatch_once();
   if (!coherent) invalidate_range(s.sink_mem);  // GPU writes -> host visibility
   std::memcpy(&gpu_value, sink_map, sizeof(gpu_value));
-  if (gpu_value != expected) {
+  if (!is_empty && gpu_value != expected) {
     char msg[256];
     std::snprintf(msg, sizeof(msg),
                   "GPU fold mismatch over %llu strided words: host=0x%08x GPU=0x%08x",
@@ -663,7 +731,7 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
 
   // ---- timed repetitions ------------------------------------------------
   const int total_reps = cfg.warmup + cfg.repetitions;
-  const std::uint64_t useful_bytes = node_count * 4;
+  const std::uint64_t useful_bytes = is_empty ? 0u : node_count * 4;
   if (spec.notes != nullptr) {
     spec.notes->push_back("vulkan device=" + probe.device_name + " driver=" + probe.driver_name +
                           " " + probe.driver_info);
@@ -680,8 +748,16 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
         "word per stride step, so at stride 64 B the hardware fetches roughly 16x more data than "
         "is counted. Compare GPU numbers only at equal stride; a cache-line-granular kernel is a "
         "roadmap item");
-    spec.notes->push_back("timing is wall clock around submit+fence-wait; it includes submit "
-                          "overhead (see docs/roadmap.md for timestamp queries)");
+    if (timed) {
+      spec.notes->push_back("timing: e2e_ms = host clock around vkQueueSubmit+fence; kernel_ms = "
+                            "device timestamps (TOP_OF_PIPE..BOTTOM_OF_PIPE), timestampPeriod=" +
+                            std::to_string(probe.timestamp_period_ns) + " ns/tick, valid bits=" +
+                            std::to_string(probe.timestamp_valid_bits) +
+                            "; dispatch_overhead_ms = e2e - kernel");
+    } else {
+      spec.notes->push_back("timing: e2e_ms only; the GPU exposes no valid timestamps "
+                            "(timestampValidBits=0), so kernel_ms is NOT reported");
+    }
     spec.notes->push_back(std::string("kernel=") + (is_random ? "memtouch_random" : "memtouch") +
                           ", node_count=" + std::to_string(node_count) +
                           ", stride_words=" + std::to_string(stride_words) +
@@ -700,7 +776,12 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     const auto t0 = SteadyClock::now();
     dispatch_once();
     const auto t1 = SteadyClock::now();
-    const double elapsed = seconds_between(t0, t1);
+    // e2e_ms spans vkQueueSubmit -> fence signal, i.e. everything the caller waits for.
+    const double e2e_ms = seconds_between(t0, t1) * 1e3;
+    const double kernel_ms = kernel_ms_from_queries();
+    const double transfer_ms = 0.0;  // zero-copy: no staging copies to time
+    const double overhead_ms =
+        kernel_ms >= 0.0 ? std::max(0.0, e2e_ms - kernel_ms) : -1.0;
 
     RunRecord rec;
     rec.run_index = run_index;
@@ -709,11 +790,24 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     rec.backend = Backend::Vulkan;
     rec.metrics = {
         Measurement{"useful_word_bandwidth_gbps",
-                    static_cast<double>(useful_bytes) / std::max(elapsed, 1e-12) / 1e9, "GB/s"},
-        Measurement{"elapsed_ms", elapsed * 1e3, "ms"},
+                    static_cast<double>(useful_bytes) / std::max(e2e_ms, 1e-9) / 1e6, "GB/s"},
+        Measurement{"elapsed_ms", e2e_ms, "ms"},
+        Measurement{"e2e_ms", e2e_ms, "ms"},
         Measurement{"useful_bytes", static_cast<double>(useful_bytes), "B"},
         Measurement{"fold_xor", static_cast<double>(gpu_value), "count"},
     };
+    if (kernel_ms >= 0.0) {
+      rec.metrics.push_back(Measurement{"kernel_ms", kernel_ms, "ms"});
+      rec.metrics.push_back(Measurement{"dispatch_overhead_ms", overhead_ms, "ms"});
+      // Kernel-only rate: what the device achieved *inside* the dispatch.
+      if (useful_bytes > 0) {
+        rec.metrics.push_back(Measurement{"kernel_bandwidth_gbps",
+                                          static_cast<double>(useful_bytes) /
+                                              std::max(kernel_ms, 1e-9) / 1e6,
+                                          "GB/s"});
+      }
+    }
+    rec.metrics.push_back(Measurement{"transfer_ms", transfer_ms, "ms"});
     emit(rec);
   }
   vkUnmapMemory(s.device, s.sink_mem);

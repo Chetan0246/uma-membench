@@ -1,0 +1,18 @@
+#version 450
+// Empty-dispatch calibration kernel (M5.1).
+//
+// One workgroup, one invocation, no memory traffic: dispatching this measures the floor
+// of what a single dispatch costs (submit + queue processing + timestamp pair). It is
+// deliberately not optimised away: the store depends on an invocation id that never
+// occurs, so the compiler keeps the branch while the GPU does no useful work.
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 1) buffer Sink { uint sink_acc[]; };
+
+void main() {
+  if (gl_GlobalInvocationID.x == 0xFFFFFFFFu) {
+    sink_acc[0] = src[0];
+  }
+}

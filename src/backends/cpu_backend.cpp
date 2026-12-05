@@ -475,6 +475,10 @@ void CpuBackend::run(const RunSpec& spec, const EmitFn& emit) {
                       std::string("workload '") + std::string(to_string(workload)) +
                           "' is a KV-shaped operation and runs through 'uma-bench kv', not the "
                           "generic memory backend");
+        case Workload::GpuEmptyDispatch:
+          throw Error(ErrorCode::Config,
+                      "'empty-dispatch' is a GPU calibration workload (Vulkan only): run "
+                      "'uma-bench gpu --workload empty-dispatch'");
       }
     }
     return acc;

@@ -50,7 +50,8 @@ generated report.
 
 ## 4. GPU coverage is partial
 
-* **What**: the Vulkan backend implements `strided_read`, `sequential_read` and `random_read` only.
+* **What**: the Vulkan backend implements `strided_read`, `sequential_read`, `random_read` and the
+  `empty_dispatch` calibration kernel only.
   No GPU write/copy/RMW/latency kernels, no GPU KV kernels, one command queue.
 * **Consequence**: GPU numbers are read-only useful-word rates; a CPU-vs-GPU KV comparison is not
   possible, and GPU-side concurrency (several queues/occupancy) is not studied.
@@ -60,11 +61,17 @@ generated report.
 
 ## 5. GPU timing includes submit overhead
 
-* **What**: wall clock around `vkQueueSubmit` + fence wait; no `vkCmdWriteTimestamp`.
-* **Consequence**: small dispatches are overhead-dominated; the effect is largest exactly where the
-  kernel is short (small pools, high clock).
-* **Reader rule**: watch `elapsed_ms`; a sub-millisecond GPU number is an upper bound on kernel time.
-* **To remove**: timestamp queries with a calibrated `timestampPeriod` (roadmap 1.4).
+* **Resolved in M5.1 for this device**: `VK_QUERY_TYPE_TIMESTAMP` pairs bracket the dispatch, so
+  `kernel_ms` is a device measurement and `dispatch_overhead_ms = e2e_ms − kernel_ms` is reported
+  next to it. `timestampPeriod` and `timestampValidBits` are recorded in `metadata.gpu`.
+* **Consequence that remains**: submit cost is not constant — it is ~0.06 ms for a null kernel and
+  a median ~0.38 ms for a 256 MiB dispatch on this machine. Compare `kernel_ms` when you care about
+  the device and `e2e_ms` when you care about what an application would see; never mix them.
+* **Devices without timestamps**: if `timestampValidBits == 0` the kernel-time metrics are omitted
+  and the run says so; no number is invented.
+* **Still missing (M5.2–M5.4)**: staged (`--gpu-memory staged`) transfers, GPU KV kernels, and the
+  roofline/efficiency model. `transfer_ms` is therefore always 0.0 today, and there is no GPU KV
+  result to compare against the CPU.
 
 ## 6. FP16 storage, not FP16 arithmetic
 

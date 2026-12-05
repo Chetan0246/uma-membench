@@ -150,3 +150,82 @@ TEST(gpu_run_records_gpu_counting_rule_consistently) {
   CHECK(meta.find("HOST_COHERENT=") != std::string::npos);  // coherence is recorded
   fs::remove_all(root);
 }
+
+TEST(gpu_reports_a_measured_kernel_time_or_says_it_cannot) {
+  const GpuProbe probe = probe_gpu(default_config());
+  if (!probe.device_found) {
+    std::printf("  skipped: no GPU\n");
+    return;
+  }
+  const fs::path root = scratch("gpu-timing");
+  fs::remove_all(root);
+  Config cfg;
+  cfg.out_dir = root.string();
+  cfg.backend = Backend::Vulkan;
+  cfg.workload = Workload::SequentialRead;
+  cfg.working_set_bytes = 1u << 20;
+  cfg.stride_bytes = 8;
+  cfg.warmup = 1;
+  cfg.repetitions = 3;
+  cfg.experiment_id = "gpu-timing";
+  CHECK(run_experiment(cfg) == 0);
+
+  const fs::path dir = root / "gpu-timing";
+  const std::string meta = umbtest::read_text(dir / "metadata.json");
+  CHECK(meta.find("\"timestamp_supported\"") != std::string::npos);
+  CHECK(meta.find("\"timestamp_period_ns\"") != std::string::npos);
+
+  const std::vector<umbtest::RawRow> rows = umbtest::read_raw(dir / "raw.csv");
+  double kernel_ms = -1.0, e2e_ms = -1.0, transfer_ms = -1.0;
+  for (const auto& row : rows) {
+    if (row.phase != "measured") continue;
+    if (row.metric == "kernel_ms") kernel_ms = row.value;
+    if (row.metric == "e2e_ms") e2e_ms = row.value;
+    if (row.metric == "transfer_ms") transfer_ms = row.value;
+  }
+  CHECK(e2e_ms > 0.0);
+  CHECK(transfer_ms == 0.0);  // zero-copy path: nothing staged
+  if (probe.timestamp_supported) {
+    // A real device measurement: the kernel must be inside the submit-to-fence window.
+    CHECK(kernel_ms > 0.0);
+    CHECK(kernel_ms <= e2e_ms * 1.0001);
+  } else {
+    // No fabricated kernel time when the device cannot time a dispatch.
+    CHECK(kernel_ms < 0.0);
+  }
+  fs::remove_all(root);
+}
+
+TEST(empty_dispatch_calibrates_the_dispatch_floor) {
+  const GpuProbe probe = probe_gpu(default_config());
+  if (!probe.device_found || !probe.timestamp_supported) {
+    std::printf("  skipped: no timestamp-capable GPU\n");
+    return;
+  }
+  const fs::path root = scratch("empty");
+  fs::remove_all(root);
+  Config cfg;
+  cfg.out_dir = root.string();
+  cfg.backend = Backend::Vulkan;
+  cfg.workload = Workload::GpuEmptyDispatch;
+  cfg.warmup = 2;
+  cfg.repetitions = 8;
+  cfg.experiment_id = "empty-dispatch";
+  CHECK(run_experiment(cfg) == 0);
+
+  const std::vector<umbtest::RawRow> rows = umbtest::read_raw(root / "empty-dispatch" / "raw.csv");
+  double kernel_ms = -1.0, e2e_ms = -1.0, overhead_ms = -1.0, useful_bytes = -1.0;
+  for (const auto& row : rows) {
+    if (row.phase != "measured") continue;
+    if (row.metric == "kernel_ms") kernel_ms = row.value;
+    if (row.metric == "e2e_ms") e2e_ms = row.value;
+    if (row.metric == "dispatch_overhead_ms") overhead_ms = row.value;
+    if (row.metric == "useful_bytes") useful_bytes = row.value;
+  }
+  CHECK(useful_bytes == 0.0);          // a calibration kernel moves no bytes
+  CHECK(kernel_ms > 0.0);
+  CHECK(e2e_ms > kernel_ms);           // submit+fence must cost more than the null kernel
+  CHECK(overhead_ms > 0.0);
+  CHECK(overhead_ms <= e2e_ms);
+  fs::remove_all(root);
+}

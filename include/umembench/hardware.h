@@ -77,6 +77,13 @@ struct GpuProbe {
   std::string driver_name;
   std::string driver_info;
   std::string driver_version;  // numeric VkPhysicalDeviceProperties::driverVersion
+  // Timestamp support (M5.1). `timestamp_period_ns` comes from
+  // VkPhysicalDeviceLimits::timestampPeriod, `timestamp_valid_bits` from the compute
+  // queue family. When valid bits are 0 the GPU cannot time a dispatch, and the backend
+  // reports that instead of inventing a kernel time.
+  bool timestamp_supported = false;
+  float timestamp_period_ns = 0.0f;
+  std::uint32_t timestamp_valid_bits = 0;
   std::string api_version;
   std::uint32_t vendor_id = 0;
   std::uint32_t device_id = 0;

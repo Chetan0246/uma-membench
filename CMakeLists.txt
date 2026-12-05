@@ -121,7 +121,7 @@ if(UMB_HAVE_VULKAN)
   # glslc -mfmt=c avoids any external xxd/embedding script.
   set(UMB_SHADER_INC_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen/shader)
   set(UMB_SHADER_INCS "")
-  foreach(shader memtouch memtouch_random)
+  foreach(shader memtouch memtouch_random noop)
     add_custom_command(
       OUTPUT ${UMB_SHADER_INC_DIR}/${shader}_spirv.inc
       COMMAND ${CMAKE_COMMAND} -E make_directory ${UMB_SHADER_INC_DIR}

@@ -100,7 +100,39 @@ Gate evidence: `ctest` 117 cases (was 101) + analysis pipeline; disassembly show
 `vcvtph2ps %ymm` and a `vfmadd` in the scoring loop; scalar and F16C modes each validate against
 their reference (5.62 vs 23.64 GB/s on the 256 MiB profile with `--pin physical`).
 
-## M5 — Validity audit (done)
+## M5 — Vulkan KV kernels, dispatch split & GPU roofline (**partial**)
+
+Implemented and verified:
+
+* **M5.1 — device-side timestamps and the dispatch split (done).** Query pool
+  (`VK_QUERY_TYPE_TIMESTAMP`, 2 queries per repetition), `timestampPeriod` and the compute queue
+  family's `timestampValidBits` read from the device and recorded in `metadata.gpu`; every timed
+  GPU repetition now reports `e2e_ms` (host, submit→fence), `kernel_ms` (device timestamps),
+  `transfer_ms` (0.0 zero-copy) and `dispatch_overhead_ms`, plus `kernel_bandwidth_gbps`.
+  New `--workload empty-dispatch` (`shaders/noop.comp`, 1 workgroup) calibrates `T_dispatch_min`.
+
+  Measured on this machine: `T_dispatch_min ≈ 0.061 ms` e2e for a null kernel (kernel itself
+  0.0015 ms), while a 256 MiB strided read shows kernel 39.1 ms / e2e 40.0 ms. The *difference*
+  (`dispatch_overhead_ms`) is 0.060 ms for the null kernel but a median 0.38 ms for the large
+  dispatch — i.e. submit cost is **not** a constant, which is exactly the quantity the split was
+  added to expose. Earlier GPU numbers in this repository were submit-dominated and understated
+  device throughput; `kernel_bandwidth_gbps` is now the device-side figure.
+
+Not implemented (the M5 gate is therefore **not met**):
+
+* **M5.2 — `--gpu-memory staged`**: zero-copy only. `transfer_ms` exists and is 0.0 by
+  construction; no staging buffer, no H2D/D2H timing, no `gpu.memory_mode` in metadata.
+* **M5.3 — Vulkan KV kernels** (`kv_scan`, `kv_scoring`, `kv_gather`, `kv_compact`, `kv_quant`)
+  and `uma-bench kv --backend vulkan`: the KV module is CPU-only. No GPU KV result exists, so no
+  CPU-vs-GPU KV comparison is possible.
+* **M5.4 — GPU roofline** (`analysis/umb_analysis/roofline.py`, `scripts/gpu_baseline.sh`,
+  `tests/test_roofline.py`): not written. `T_dispatch_min` and a kernel-bandwidth baseline can be
+  measured today with the M5.1 code, but the efficiency model is absent.
+
+The gate criteria that depend on M5.2–M5.4 (five Vulkan KV ops verified in both memory modes,
+75 %-of-peak coalescing check, staged-vs-zero-copy e2e comparison) are unimplemented.
+
+## M5b — Validity audit (done)
 
 Independent audit of the repository against 16 failure modes, with severity, location, distortion
 and correction for each finding: `docs/research_validity_audit.md`. Fixed with regression tests:

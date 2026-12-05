@@ -9,7 +9,7 @@ worthless.** Every run records its hardware, its build flags, its exact configur
 count, every repetition, the derived statistics — and refuses to report anything if its own
 correctness check fails.
 
-**Status: M3 — KV workload model.** Eight CPU workloads, working-set sweeps, per-run verification, and
+**Status: M4 complete; M5 partial (device-side GPU timing; see docs/roadmap.md).** Eight CPU workloads, working-set sweeps, per-run verification, and
 concurrent CPU + integrated-GPU conditions with baselines, randomised ordering, cooldown, measured
 clocks/thermals and derived slowdown/interference ratios, and a KV-shaped workload module (scan,
 scoring, top-k, gather, compaction, quantize/dequantize, metadata traversal) over configurable

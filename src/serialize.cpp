@@ -356,6 +356,9 @@ void write_metadata(std::ostream& out, const Config& cfg, const HardwareSnapshot
   j.field_str("driver_info", outcome.gpu.driver_info);
   j.field_str("driver_version", outcome.gpu.driver_version);
   j.field_str("api_version", outcome.gpu.api_version);
+  j.field_bool("timestamp_supported", outcome.gpu.timestamp_supported);
+  j.field_num("timestamp_period_ns", outcome.gpu.timestamp_period_ns);
+  j.field_uint("timestamp_valid_bits", outcome.gpu.timestamp_valid_bits);
   j.field_int("selected_index", outcome.gpu.selected_index);
   j.field_uint("largest_heap_bytes", outcome.gpu.largest_heap_bytes);
   j.field_bool("device_local_host_visible", outcome.gpu.device_local_host_visible);

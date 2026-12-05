@@ -40,6 +40,10 @@ enum class Workload {
   KvCopyCompact,
   KvQuantDequant,
   KvMetadataTraversal,
+
+  /// One-workgroup no-op dispatch. Exists to calibrate the minimum dispatch cost
+  /// (`T_dispatch_min`); it moves no bytes and reports no bandwidth. Vulkan only.
+  GpuEmptyDispatch,
 };
 
 /// True for the KV-shaped operations (a different parameter space than stride/latency).

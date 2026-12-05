@@ -11,10 +11,11 @@ Three files per experiment, in `<out>/<experiment_id>/`:
 All three are written to `<name>.tmp` and then `rename()`d, so a crash never leaves a truncated
 file under a final name, and `metadata.json` never exists for an incomplete run.
 
-Schema version: **`metadata.schema.version = "1.4"`**. Version history: `1.0` (M0), `1.1` (CPU
+Schema version: **`metadata.schema.version = "1.5"`**. Version history: `1.0` (M0), `1.1` (CPU
 engine: workload vocabulary, phases, byte definitions), `1.2` (contention: per-row backend,
 `contention` block), `1.3` (KV module: `kv` block, `total_traffic_gbps`, `verify_ms`), `1.4` (M4:
-`cpu_pin` block, `kv.fp16_conv`, `contention.sets`). All changes are additive or renames, described
+`cpu_pin` block, `kv.fp16_conv`, `contention.sets`), `1.5` (M5.1: device-side
+timestamps, `kernel_ms`/`e2e_ms`/`dispatch_overhead_ms`/`transfer_ms`). All changes are additive or renames, described
 in §5; the meaning of a stored value never changes silently, and `raw.csv` has not needed a new
 column since 1.2.
 
@@ -122,6 +123,9 @@ column since 1.2.
     "device_type": "integrated_gpu",           // integrated_gpu|discrete_gpu|virtual_gpu|cpu|other
     "driver_name": "radv", "driver_info": "Mesa 26.2.6", "driver_version": "109060102",
     "api_version": "1.4.354",
+    "timestamp_supported": true,        // 1.5: device can time a dispatch
+    "timestamp_period_ns": 10.019,      // VkPhysicalDeviceLimits::timestampPeriod
+    "timestamp_valid_bits": 64,         // compute queue family timestampValidBits
     "selected_index": 0,
     "largest_heap_bytes": 8589934592,
     "device_local_host_visible": true,          // the UMA zero-copy property
@@ -306,7 +310,12 @@ Metric vocabulary (schema 1.1):
 | `verify_ms` | ms | finalize | cpu | cost of the correctness scan |
 | `verify_ok` | bool | finalize | cpu | 1 = the run's self-check passed (a failed check exits 5) |
 | `verify_elements_checked` | count | finalize | cpu | elements covered by the correctness check |
-| `useful_word_bandwidth_gbps` | GB/s | measured | vulkan | useful words only (see the GPU caveat) |
+| `useful_word_bandwidth_gbps` | GB/s | measured | vulkan | useful words only, over the **e2e** window (see the GPU caveat) |
+| `e2e_ms` | ms | measured | vulkan | host clock around `vkQueueSubmit` … fence signal (what a caller waits for) |
+| `kernel_ms` | ms | measured | vulkan | device timestamps (`TOP_OF_PIPE`…`BOTTOM_OF_PIPE`), `Δticks × timestampPeriod × 1e-6`. **Absent** when the device exposes no valid timestamps — never fabricated |
+| `dispatch_overhead_ms` | ms | measured | vulkan | `e2e_ms − kernel_ms`: submit, queue processing, fence signalling |
+| `kernel_bandwidth_gbps` | GB/s | measured | vulkan | useful bytes / `kernel_ms`: device-side rate, excluding submit overhead |
+| `transfer_ms` | ms | measured | vulkan | staging copies only; `0.0` on the zero-copy path |
 | `useful_bytes` | B | measured | vulkan, cpu (kv) | counted bytes for that lane (GPU: nodes × 4 B; KV: `metadata.kv.traffic.useful_bytes`) |
 | `total_traffic_gbps` | GB/s | measured | cpu (kv) | total implementation traffic / elapsed — differs from `effective_bandwidth_gbps` only where an intermediate exists (quantization) |
 | `total_traffic_bytes` | B | measured | cpu (kv) | total bytes moved, including intermediates |
@@ -452,3 +461,13 @@ Added fields (additive, ignore-if-unknown): `workload.cli_name`, `.elements`,
 | `<out>/kv-sweep-summary.csv` | one row per KV sweep run: `op, backend, tokens, pool_bytes, selectivity, k_blocks, threads, pin, fp16_conv, median_ms, iqr_ms, cv, useful_gbps, total_gbps`. |
 
 `raw.csv` columns are unchanged from 1.2, so older runs remain loadable by every consumer.
+
+### 5.5 Added in schema 1.5 (M5.1)
+
+* GPU raw rows gain `e2e_ms`, `kernel_ms`, `transfer_ms`, `dispatch_overhead_ms` and
+  `kernel_bandwidth_gbps`. `elapsed_ms` keeps its meaning (`e2e_ms`, backward compatible).
+* `metadata.gpu` gains `timestamp_supported`, `timestamp_period_ns`, `timestamp_valid_bits`.
+  When `timestamp_supported` is false the kernel-time metrics are **omitted** (not zero, not NaN)
+  and a run note says why, so no consumer can mistake an absent measurement for a fast kernel.
+* New GPU-only workload `gpu_empty_dispatch` (`--workload empty-dispatch`): one workgroup, no
+  traffic, used to calibrate the minimum dispatch cost.
