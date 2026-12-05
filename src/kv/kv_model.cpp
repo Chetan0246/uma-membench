@@ -139,6 +139,12 @@ std::uint64_t Spec::selected() const {
   const std::uint64_t blocks = geometry.blocks();
   if (blocks == 0) return 0;
   if (selected_blocks != 0) return std::min(selected_blocks, blocks);
+  if (selectivity > 0.0) {
+    // Documented sweep rule: k = max(1, round(selectivity * blocks)).
+    const auto k = static_cast<std::uint64_t>(
+        std::llround(selectivity * static_cast<double>(blocks)));
+    return std::clamp<std::uint64_t>(k, 1, blocks);
+  }
   if (selection_ratio <= 0.0) return 0;
   const auto derived = static_cast<std::uint64_t>(
       std::ceil(selection_ratio * static_cast<double>(blocks)));
@@ -207,6 +213,9 @@ void validate(Spec& spec, const std::string& where) {
   }
   if (spec.selection_ratio < 0.0 || spec.selection_ratio > 1.0) {
     fail("selection_ratio must be within [0, 1]");
+  }
+  if (spec.selectivity < 0.0 || spec.selectivity > 1.0) {
+    fail("selectivity must be within (0, 1]");
   }
 
   const std::uint64_t blocks = g.blocks();
@@ -442,6 +451,9 @@ std::string describe_spec(const Spec& spec) {
   os << "traffic def   = " << traffic_definition(spec.op) << '\n';
   os << "required      = " << human_bytes(spec.required_bytes()) << " (budget "
      << human_bytes(spec.max_size_bytes) << ")\n";
+  os << "fp16 decode   = " << to_string(spec.fp16_conv) << " (resolve "
+     << to_string(resolve_fp16_conv(spec.fp16_conv)) << "; F16C compiled in: "
+     << (fp16_f16c_available() ? "yes" : "no") << ")\n";
   os << "validate      = " << (spec.validate ? "reference comparison enabled" : "DISABLED") << '\n';
   return os.str();
 }

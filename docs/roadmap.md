@@ -68,7 +68,7 @@ variance.
 
 | # | Item | Design | Validation |
 |---|---|---|---|
-| 1.1 | CPU affinity pinning | optional `affinity = none\|per-thread` using `sched_setaffinity`; per-thread CPU id recorded in metadata and in a `cpu_id` raw column | A/B on the 4 MiB latency point: expect `cv` to drop; record both |
+| 1.1 | ~~CPU affinity pinning~~ | done in M4.3 (`--pin none\|physical\|compact`, requested + observed CPUs in `metadata.cpu_pin`); a per-repetition `cpu_id` raw column is still absent | — |
 | 1.2 | Invalid-run guard | refuse (exit 2) when `elapsed_ms < 0.01` unless `allow_short_run = true` — the `inner_passes` target makes this rare but not impossible | unit test with a deliberately tiny working set |
 | 1.3 | Crash-safe raw output | append rows to `raw.csv` per repetition, finalised at the end | kill -9 mid-run, then rerun `verify` on the partial file (must fail cleanly) |
 | 1.4 | GPU timestamp queries | `vkCmdWriteTimestamp` before/after dispatch with a calibrated `timestampPeriod`; report `gpu_kernel_ms` next to `elapsed_ms` | compare both windows on a 256 MiB dispatch; document the delta |
@@ -82,6 +82,23 @@ blocks the uncore PMUs (`amd_umc`, `amd_l3`, `amd_df`) that would make bandwidth
 meaningful, and `dmesg_restrict=1` plus the 8 MiB `memlock` limit mean a privileged helper is
 required. A privileged path would be documented as such, with a degraded non-root mode — never
 silently approximated.
+
+## M4 — CPU KV hardening, pinning & break-even sweeps (done, SPEC_M4_M5.md)
+
+Delivered: (M4.1) microarchitecture corrected to **Zen 4 Hawk Point** (family 19h / model 0x75, so
+GCC's `znver4` mapping is accurate) across the docs, and MIT `LICENSE` added; (M4.2) audited why
+FP16 kernels were conversion-bound (only scalar `vcvtph2ps %xmm` in the disassembly) and added an
+`#if __F16C__ && __AVX2__` decode path using `_mm256_cvtph_ps` + `_mm256_fmadd_ps`, exposed as
+`--fp16-conv auto|f16c|scalar` and recorded as `metadata.kv.fp16_conv` — `scoring` went from
+**5.6 → 23.6 GB/s** with the scalar reference untouched; (M4.3) `--pin none|physical|compact` on
+`cpu`, `kv` and `contention`, applied inside each worker before the warm-up barrier, with
+`metadata.cpu_pin.{policy,source,requested,observed}`; (M4.4) `--sweep-tokens`,
+`--sweep-selectivity`, `--selectivity` and `<out>/kv-sweep-summary.csv`, plus
+`scripts/kv_cpu_sweep.sh`.
+
+Gate evidence: `ctest` 117 cases (was 101) + analysis pipeline; disassembly shows 8-wide
+`vcvtph2ps %ymm` and a `vfmadd` in the scoring loop; scalar and F16C modes each validate against
+their reference (5.62 vs 23.64 GB/s on the 256 MiB profile with `--pin physical`).
 
 ## M5 — Validity audit (done)
 
@@ -136,7 +153,7 @@ Findings (documented in `docs/kv_workload_model.md` §9–11):
 | 2.2 | GPU write/copy kernels | parity with the CPU backend; the GPU currently implements read kernels (`strided_read`, `sequential_read`, `random_read`) |
 | 2.9 | RMW variants (atomic add, dependent chain add) | separates store-buffer effects from read-modify-write ordering |
 | 2.10 | GPU-side concurrency within a stream | several queues / dispatch sizes instead of one queue, to test whether the GPU-side interference scales with occupancy |
-| 4.7 | Vectorized FP16 conversion in the KV kernels | 8 elements per instruction instead of 1; unlocks a memory-bound `scoring` measurement (see M3 findings) |
+| 4.7 | ~~Vectorized FP16 conversion~~ | done in M4.2 (`--fp16-conv f16c`, 5.6 → 23.6 GB/s) |
 | 4.8 | Real KV traces | validate the synthetic model against a recorded attention access pattern before any claim about real-model behaviour |
 | 5.2 | Warn below 5 measured repetitions | audit 13.1: `repetitions >= 2` currently passes; a stdev from two samples is not a spread |
 | 5.3 | Index-mixed KV fold | audit 10.3: strengthens `scan`/`metadata` verification against a slot visited twice |
@@ -192,7 +209,7 @@ simulation results would need their own validation methodology before being publ
 | Item | Status / requirement |
 |---|---|
 | CI matrix (CPU-only build, with-Vulkan build, clang build) | not set up; clang is not installed on the reference machine (repo has 22.1.8) |
-| Licence | **missing** — must be chosen by the owner before the project is meaningfully open source (MIT/Apache-2.0 suggested) |
+| Licence | MIT, in `LICENSE` (added in M4.1) |
 | Packaging (distro package, wheel for the Python module) | not started; `python/pyproject.toml` exists |
 | Dataset publication | a run directory is self-describing; a `docs/publishing.md` with a manifest/tarball convention is needed |
 | Schema golden test | pin `metadata.json`/`raw.csv` byte-for-byte for a fixed config |
@@ -207,7 +224,7 @@ simulation results would need their own validation methodology before being publ
 | ROCm/HIP backend | Not installed; gfx1103 support unverified (report §5.1). Shipping an unexecutable code path would violate the project's own rule. Revisit only after `rocminfo` + a working HIP kernel are verified on the target machine. |
 | OpenCL backend | Zero platforms available (report §5.2); `mesa-libOpenCL` would add a runtime that still cannot be verified against RADV here. |
 | NPU (XDNA) backend | `/dev/accel/accel0` exists, but no user-space toolchain was verified. Discovery is recorded; execution is not claimed. |
-| `-march=native` as default | Maps to znver4 on this Zen 5 part and is not reproducible (report §6). |
+| `-march=native` as default | Not reproducible across machines: the resulting code depends on the build host (report §6). On this Zen 4 part it resolves to the correct `znver4`. |
 | `perf`-based bandwidth counters in default mode | Blocked by `perf_event_paranoid=2`; would require a root helper. |
 | Hard-coded cache sizes / peak bandwidth tables | Fabrication. All hardware facts are discovered or recorded as unknown. |
 | JSON config input | Would need a hand-written parser in the measurement path or a third-party dependency. Line-oriented config + JSON output was chosen instead. |

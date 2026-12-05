@@ -57,13 +57,19 @@ std::string make_experiment_id(const Config& cfg, const HardwareSnapshot& hw) {
   key << to_string(cfg.workload) << '|' << to_string(cfg.pattern) << '|' << cfg.working_set_bytes
       << '|' << cfg.stride_bytes << '|' << cfg.threads << '|' << cfg.warmup << '|'
       << cfg.repetitions << '|' << cfg.seed << '|' << to_string(cfg.backend) << '|'
+      // Configuration fields that change what is measured must be part of the identity,
+      // otherwise two different runs collide on one directory and one silently replaces
+      // the other.
+      << cfg.accumulators << '|' << to_string(cfg.pin) << '|'
       << hw.cpu.model_name << '|' << hw.kernel_release;
   char hash[16];
   std::snprintf(hash, sizeof(hash), "%06x", fnv1a(key.str()) & 0xFFFFFFu);
 
   std::ostringstream id;
   id << ts << '-' << cli_name(cfg.workload) << '-' << human_bytes(cfg.working_set_bytes) << '-'
-     << cfg.stride_bytes << 'B' << '-' << hash;
+     << cfg.stride_bytes << 'B';
+  if (cfg.pin != PinPolicy::None) id << "-pin" << to_string(cfg.pin);
+  id << '-' << hash;
   return sanitize(id.str());
 }
 
@@ -298,10 +304,16 @@ int run_one(Config& cfg, RunOutcome* out, const ContentionInfo* contention,
   spec.notes = &outcome.notes;
   spec.inner_passes = &outcome.inner_passes;
   spec.gate_measured = measured_gate;
+  PinReport pin_report;
+  spec.pin = &pin_report;
   outcome.has_thermal = true;
   outcome.thermal_before = sample_thermal();
   if (outcome.has_contention) outcome.contention.thermal_before = outcome.thermal_before;
   backend->run(spec, [&outcome](const RunRecord& rec) { outcome.records.push_back(rec); });
+  if (!pin_report.requested.empty() || pin_report.policy != "none") {
+    outcome.has_cpu_pin = true;
+    outcome.cpu_pin = pin_report;
+  }
   outcome.thermal_after = sample_thermal();
   outcome.run_energy_joules = energy_delta_joules(outcome.thermal_before, outcome.thermal_after);
   if (outcome.has_contention) {

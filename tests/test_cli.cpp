@@ -3,6 +3,7 @@
 
 #include "test_framework.h"
 #include "umembench/cli.h"
+#include "umembench/kv.h"
 #include "umembench/config.h"
 #include "umembench/error.h"
 
@@ -81,6 +82,58 @@ TEST(legacy_flat_form_still_works) {
   CHECK(options.config.working_set_bytes == 2ull * 1024 * 1024);
   CHECK(options.config.seed == 999);
   CHECK(options.config.stride_bytes == 64);  // default stride for strided/random workloads
+}
+
+TEST(pin_flag_is_parsed_on_all_three_subcommands) {
+  const CliOptions cpu = parse({"cpu", "--workload", "sequential-read", "--size", "1MiB",
+                                "--pin", "physical", "--repetitions", "3"});
+  CHECK(cpu.config.pin == PinPolicy::Physical);
+
+  const CliOptions kv_options = parse({"kv", "--op", "scan", "--tokens", "256", "--layers", "1",
+                                       "--pin", "compact", "--repetitions", "3"});
+  CHECK(kv_options.kv_spec.pin == PinPolicy::Compact);
+
+  const CliOptions contention = parse({"contention", "--cpu-workload", "sequential-read",
+                                       "--cpu-size", "1MiB", "--pin", "physical",
+                                       "--no-gpu", "--repetitions", "3"});
+  CHECK(contention.contention.cpu.pin == PinPolicy::Physical);
+
+  // Default preserves the old (unpinned) behaviour.
+  CHECK(parse({"cpu", "--workload", "sequential-read", "--size", "1MiB"}).config.pin ==
+        PinPolicy::None);
+
+  CHECK_THROWS_CODE(parse({"cpu", "--workload", "sequential-read", "--pin", "sideways"}),
+                    ErrorCode::Config);
+  CHECK_THROWS_CODE(parse({"kv", "--op", "scan", "--pin", "sideways"}), ErrorCode::Usage);
+}
+
+TEST(kv_fp16_conv_and_sweep_flags) {
+  const CliOptions scalar = parse({"kv", "--op", "scoring", "--tokens", "256", "--layers", "1",
+                                   "--fp16-conv", "scalar", "--repetitions", "3"});
+  CHECK(scalar.kv_spec.fp16_conv == kv::Fp16Conv::Scalar);
+
+  const CliOptions f16c = parse({"kv", "--op", "scoring", "--fp16-conv", "f16c"});
+  CHECK(f16c.kv_spec.fp16_conv == kv::Fp16Conv::F16c);
+  CHECK_THROWS_CODE(parse({"kv", "--op", "scoring", "--fp16-conv", "magic"}), ErrorCode::Usage);
+
+  const CliOptions sweep = parse({"kv", "--op", "gather", "--tokens", "256", "--layers", "1",
+                                  "--sweep-tokens", "256,1024",
+                                  "--sweep-selectivity", "0.05,0.5"});
+  CHECK(sweep.kv_sweep);
+  CHECK(sweep.kv_sweep_tokens.size() == 2);
+  CHECK(sweep.kv_sweep_tokens[1] == 1024);
+  CHECK(sweep.kv_sweep_selectivity.size() == 2);
+
+  // Selectivity and an explicit block count cannot both define the selection.
+  bool rejected = false;
+  try {
+    parse({"kv", "--op", "gather", "--selectivity", "0.2", "--selected-blocks", "4"});
+  } catch (const Error& e) {
+    rejected = e.code() == ErrorCode::Usage;
+  }
+  CHECK(rejected);
+  CHECK_THROWS_CODE(parse({"kv", "--op", "gather", "--sweep-selectivity", "1.5"}),
+                    ErrorCode::Usage);
 }
 
 TEST(cli_errors_are_specific) {

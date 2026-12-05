@@ -30,6 +30,23 @@ namespace umb::kv {
 /// matters for a memory-characterisation tool.
 enum class DType { Fp32, Fp16 };
 
+/// FP16 decode strategy for the kernels.
+///
+/// `Auto` resolves to `F16c` when the build has `__F16C__`+`__AVX2__` (true for
+/// `-march=x86-64-v3`), else `Scalar`. The *conversion itself is exact either way*
+/// (binary16 has an exact float32 representation), so the two modes produce bitwise
+/// identical decoded values; only the accumulation order in `scoring` differs, because
+/// the F16C path uses 8-wide fused multiply-add. The scalar decoder is never removed:
+/// it is what the single-threaded reference uses.
+enum class Fp16Conv { Auto, F16c, Scalar };
+
+std::string_view to_string(Fp16Conv conv);
+bool parse_fp16_conv(std::string_view text, Fp16Conv& out);
+/// True when this binary contains the vectorised path.
+bool fp16_f16c_available();
+/// Auto -> F16c (if available) or Scalar. Never returns Auto.
+Fp16Conv resolve_fp16_conv(Fp16Conv conv);
+
 std::string_view to_string(DType dtype);
 bool parse_dtype(std::string_view text, DType& out);
 std::uint32_t element_bytes(DType dtype);
@@ -94,12 +111,18 @@ struct Spec {
   std::uint32_t stride_blocks = 1;   // for Access::Strided
   double selection_ratio = 0.05;     // used when selected_blocks == 0
   std::uint64_t selected_blocks = 0; // 0 => derive from selection_ratio
+  /// Selectivity as a fraction of blocks: k = max(1, round(selectivity * blocks)).
+  /// Takes precedence over `selection_ratio` when > 0; this is the parameter the sweep
+  /// flags drive, so `--selectivity` and `--sweep-selectivity` mean the same thing.
+  double selectivity = 0.0;
   int threads = 0;                   // 0 => all allowed CPUs
   int warmup = 3;
   int repetitions = 10;
   std::uint64_t seed = 12345;
   std::uint64_t max_size_bytes = kDefaultMaxSizeBytes;
   bool validate = true;  // run the reference implementation and compare
+  Fp16Conv fp16_conv = Fp16Conv::Auto;  // resolved before running, recorded in metadata
+  PinPolicy pin = PinPolicy::None;      // worker affinity, recorded in metadata
   std::string label;     // profile name, used in the experiment id
 
   /// Resolved number of selected blocks (>= 1, <= blocks()).
@@ -126,6 +149,12 @@ Traffic expected_traffic(const Spec& spec);
 std::uint16_t float_to_half(float value);
 float half_to_float(std::uint16_t value);
 
+/// Decodes `n` consecutive binary16 values into `dst`.
+/// `Scalar` calls `half_to_float` per element (the reference decoder); `F16c` uses
+/// `_mm256_cvtph_ps` eight at a time when compiled with F16C+AVX2. Both are exact.
+void half_to_float_batch(const std::uint16_t* src, float* dst, std::size_t n,
+                         Fp16Conv conv);
+
 /// Element i of `region` (region must hold at least (i+1) * element_bytes bytes).
 float load_element(const std::byte* region, std::uint64_t index, DType dtype);
 void store_element(std::byte* region, std::uint64_t index, DType dtype, float value);
@@ -146,9 +175,11 @@ struct QuantResult {
 
 /// Quantizes `count` elements with a symmetric per-block scale (absmax/127), then
 /// dequantizes into `out` (FP32). `scratch_q` must hold `count` int8 values.
+/// `conv` only selects how source elements are decoded; the quantization arithmetic is
+/// identical in both modes, so outputs are bitwise identical.
 QuantResult quantize_dequantize_block(const std::byte* src, std::uint64_t src_element_offset,
                                       DType src_dtype, std::uint64_t count, std::int8_t* scratch_q,
-                                      float* out);
+                                      float* out, Fp16Conv conv = Fp16Conv::Auto);
 
 // ---------------------------------------------------------------------------
 // Top-k selection
@@ -271,6 +302,28 @@ std::string compare_outcomes(const Spec& spec, const OpOutcome& got, const OpOut
 /// Only this reader touches JSON; no measured path ever parses it.
 Spec load_profile_json(const std::string& path);
 
+/// One line of `<out>/kv-sweep-summary.csv`.
+struct KvRunSummary {
+  std::string experiment_id, op, backend, pin, fp16_conv;
+  std::uint64_t tokens = 0, pool_bytes = 0, k_blocks = 0;
+  double selectivity = 0.0;
+  int threads = 0;
+  double median_ms = 0.0, iqr_ms = 0.0, cv = 0.0, useful_gbps = 0.0, total_gbps = 0.0;
+};
+
+/// Sweep description: one run per (tokens, selectivity) combination.
+struct KvSweepPlan {
+  Spec base;                        // op/dtype/access/threads/pin/conv/protocol/limits
+  std::vector<std::uint64_t> tokens;       // empty => base.geometry.tokens
+  std::vector<double> selectivities;       // empty => base.selectivity (or selection_ratio)
+  std::string out_dir = "results";
+  bool force = false;
+};
+
+/// Runs the sweep, skipping (with a message) any combination that would exceed the memory
+/// budget, and writes `<out>/kv-sweep-summary.csv`. Returns 0 on success.
+int run_kv_sweep(const KvSweepPlan& plan);
+
 /// Renders a spec as the same JSON schema (used by --print-profile / tests).
 std::string spec_to_json(const Spec& spec);
 
@@ -284,7 +337,9 @@ std::string traffic_definition(Op op);
 /// Runs one KV experiment: allocation/initialisation separated from the measured
 /// repetitions, reference validation, raw rows, metadata and statistics. Returns a
 /// process exit code and throws umb::Error on failure.
-int run_kv_experiment(Spec spec, const std::string& out_dir, bool force);
+/// `summary` (optional) receives the per-run medians for the sweep CSV.
+int run_kv_experiment(Spec spec, const std::string& out_dir, bool force,
+                      KvRunSummary* summary = nullptr);
 
 /// Human-readable summary of a spec, for --dry-run.
 std::string describe_spec(const Spec& spec);

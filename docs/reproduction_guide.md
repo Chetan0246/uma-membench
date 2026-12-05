@@ -28,8 +28,9 @@ ninja -C build
 
 Pinned, recorded build settings:
 
-* `-march` is explicit (`UMB_MARCH`, default `x86-64-v3`). `native` is **refused**: on this Zen 5
-  part GCC maps it to `znver4`, and it is not reproducible across machines.
+* `-march` is explicit (`UMB_MARCH`, default `x86-64-v3`). `native` is **refused** because it is not
+  reproducible across machines. (This host is a Zen 4 Hawk Point part, family 19h / model 0x75, so
+  GCC resolving `native` to `znver4` is correct.)
 * The engine compiles at `-O3` regardless of `CMAKE_BUILD_TYPE`; the value is recorded in
   `metadata.software.cxx_flags` of every run.
 * CPU-only build (always supported): `cmake -S . -B build-cpu -DUMB_ENABLE_VULKAN=OFF && ninja -C build-cpu`.
@@ -43,7 +44,7 @@ Sanity output after configure:
 ## 2. Verify the instrument before producing results
 
 ```sh
-ctest --test-dir build --output-on-failure          # 101 C++ cases + analysis pipeline
+ctest --test-dir build --output-on-failure          # 117 C++ cases + analysis pipeline
 python3 -m unittest discover -s analysis/tests      # 24 analysis cases
 python3 -m unittest discover -s python/tests        # 19 stdlib-reader cases
 ```
@@ -75,6 +76,10 @@ Everything committed under `samples/` and `reports/` is reproducible from two sc
 # KV matrix (7 operations + patterns + fp16/fp32 + thread scaling)
 ./scripts/kv_matrix.sh ./build/uma-bench samples/kv
 
+# KV size x selectivity sweep, pinned to physical cores (M4.4)
+TOKENS=256,1024,4096 SELECTIVITY=0.01,0.05,0.25 \
+    ./scripts/kv_cpu_sweep.sh ./build/uma-bench samples/kv-sweep
+
 # the full analysis report from whatever is in samples/
 python3 analysis/analyze.py --input samples/ --output reports/
 ```
@@ -102,6 +107,11 @@ PY
 The commands include the settings that define the run (`--size`, `--stride`, `--threads`, `--seed`,
 `--repetitions`, `--selected-blocks` or `--selection-ratio`, `--sets`, `--max-size`, `--force`) so
 the rerun is a like-for-like comparison. Add `--out <dir>` to keep it away from the original.
+
+Two configuration fields are *not* printed by the reconstruction but are recorded in metadata, so
+add them by hand when they matter: `--pin` (`metadata.cpu_pin.policy`) and `--fp16-conv`
+(`metadata.kv.fp16_conv`). Both now appear in the experiment id, so a mismatched rerun lands in a
+different directory instead of overwriting the original.
 
 By hand, from the metadata:
 

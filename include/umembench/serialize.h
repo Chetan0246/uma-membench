@@ -104,6 +104,7 @@ struct ContentionInfo {
 /// accounting. Serialized as `metadata.kv`.
 struct KvInfo {
   std::string op, dtype, access;
+  std::string fp16_conv;  // "f16c" | "scalar" (resolved, never "auto")
   std::uint64_t tokens = 0, layers = 0, kv_heads = 0, head_dim = 0, block_tokens = 0;
   std::uint64_t blocks = 0, blocks_per_layer = 0, elements = 0, elements_per_block = 0;
   std::uint64_t block_bytes = 0, pool_bytes = 0, metadata_bytes = 0;
@@ -153,6 +154,10 @@ struct RunOutcome {
   /// Thermal/clock state around the measured window. Recorded for every run: without
   /// it a reader cannot tell whether two bandwidth numbers were taken at the same
   /// frequency, which is the single largest confounder on an unpinned machine.
+  /// Worker affinity, recorded so a reader knows whether threads could migrate.
+  bool has_cpu_pin = false;
+  PinReport cpu_pin;
+
   bool has_thermal = false;
   ThermalSample thermal_before;
   ThermalSample thermal_after;

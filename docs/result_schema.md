@@ -11,10 +11,12 @@ Three files per experiment, in `<out>/<experiment_id>/`:
 All three are written to `<name>.tmp` and then `rename()`d, so a crash never leaves a truncated
 file under a final name, and `metadata.json` never exists for an incomplete run.
 
-Schema version: **`metadata.schema.version = "1.3"`**. Version history: `1.0` (M0), `1.1` (CPU
+Schema version: **`metadata.schema.version = "1.4"`**. Version history: `1.0` (M0), `1.1` (CPU
 engine: workload vocabulary, phases, byte definitions), `1.2` (contention: per-row backend,
-`contention` block), `1.3` (KV module: `kv` block, `total_traffic_gbps`, `verify_ms`). All changes
-are additive or renames, described in §5; the meaning of a stored value never changes silently.
+`contention` block), `1.3` (KV module: `kv` block, `total_traffic_gbps`, `verify_ms`), `1.4` (M4:
+`cpu_pin` block, `kv.fp16_conv`, `contention.sets`). All changes are additive or renames, described
+in §5; the meaning of a stored value never changes silently, and `raw.csv` has not needed a new
+column since 1.2.
 
 ---
 
@@ -184,6 +186,7 @@ are additive or renames, described in §5; the meaning of a stored value never c
       "total_traffic_bytes": 26869760,       // includes intermediates (differs for quant_dequant)
       "definition": "useful = total = 2 * k * block_bytes: ..."
     },
+    "fp16_conv": "f16c",                       // resolved decode path: f16c | scalar (1.4)
     "validation": { "enabled": true, "result": "match", "reference_ms": 12.4, "verify_ms": 0.9 },
     "selection_prep_ms": 31.2
   },
@@ -438,3 +441,14 @@ Added fields (additive, ignore-if-unknown): `workload.cli_name`, `.elements`,
   order, `threads` is the worker count.
 * A KV run whose reference comparison fails exits 5 and leaves no `metadata.json`, like any other
   verification failure.
+
+### 5.4 Added in schema 1.4 (M4)
+
+| Field | Meaning |
+|---|---|
+| `metadata.cpu_pin` | `{policy, source, requested[], observed[]}` — worker affinity. `source` is `thread_siblings_list` (topology-derived), `compact-order`, or `none`; `observed` holds `sched_getcpu()` from inside each worker after pinning, so requested and actual placement can be compared. Absent in 1.0–1.3 runs (those were unpinned). |
+| `metadata.kv.fp16_conv` | resolved FP16 decode path (`f16c` or `scalar`, never `auto`). Both decode bitwise-identically; the F16C `scoring` path accumulates with fused multiply-add, so scores can differ from scalar mode in the last ULPs (bounded by test, see `docs/kv_workload_model.md` §3). |
+| `metadata.contention.sets` | how many times the condition set was repeated (needed to reproduce `--sets`). |
+| `<out>/kv-sweep-summary.csv` | one row per KV sweep run: `op, backend, tokens, pool_bytes, selectivity, k_blocks, threads, pin, fp16_conv, median_ms, iqr_ms, cv, useful_gbps, total_gbps`. |
+
+`raw.csv` columns are unchanged from 1.2, so older runs remain loadable by every consumer.

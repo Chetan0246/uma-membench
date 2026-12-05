@@ -7,11 +7,15 @@
 // (docs/kv_workload_model.md §3).
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
-#if defined(__F16C__)
+#if defined(__F16C__) && defined(__AVX2__)
 #include <immintrin.h>
+#define UMB_HAVE_F16C_AVX2 1
+#else
+#define UMB_HAVE_F16C_AVX2 0
 #endif
 
 #include "umembench/kv.h"
@@ -113,6 +117,59 @@ float half_to_float(std::uint16_t half) {
 #endif
 }
 
+std::string_view to_string(Fp16Conv conv) {
+  switch (conv) {
+    case Fp16Conv::Auto: return "auto";
+    case Fp16Conv::F16c: return "f16c";
+    case Fp16Conv::Scalar: return "scalar";
+  }
+  return "unknown";
+}
+
+bool parse_fp16_conv(std::string_view text, Fp16Conv& out) {
+  std::string v;
+  v.reserve(text.size());
+  for (char ch : text) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (!std::isspace(c)) v.push_back(static_cast<char>(std::tolower(c)));
+  }
+  if (v == "auto") { out = Fp16Conv::Auto; return true; }
+  if (v == "f16c" || v == "vector" || v == "avx") { out = Fp16Conv::F16c; return true; }
+  if (v == "scalar" || v == "reference") { out = Fp16Conv::Scalar; return true; }
+  return false;
+}
+
+bool fp16_f16c_available() {
+#if UMB_HAVE_F16C_AVX2
+  return true;
+#else
+  return false;
+#endif
+}
+
+Fp16Conv resolve_fp16_conv(Fp16Conv conv) {
+  if (conv != Fp16Conv::Auto) return conv;
+  return fp16_f16c_available() ? Fp16Conv::F16c : Fp16Conv::Scalar;
+}
+
+void half_to_float_batch(const std::uint16_t* src, float* dst, std::size_t n, Fp16Conv conv) {
+  const Fp16Conv mode = resolve_fp16_conv(conv);
+#if UMB_HAVE_F16C_AVX2
+  if (mode == Fp16Conv::F16c) {
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      const __m128i halves = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(halves));
+    }
+    for (; i < n; ++i) dst[i] = half_to_float(src[i]);
+    return;
+  }
+#else
+  (void)mode;
+#endif
+  for (std::size_t i = 0; i < n; ++i) dst[i] = half_to_float(src[i]);
+}
+
 // ---------------------------------------------------------------------------
 // element access
 // ---------------------------------------------------------------------------
@@ -161,15 +218,32 @@ void fill_pool(std::byte* pool, std::uint64_t elements, DType dtype, std::uint64
 // ---------------------------------------------------------------------------
 QuantResult quantize_dequantize_block(const std::byte* src, std::uint64_t src_element_offset,
                                       DType src_dtype, std::uint64_t count, std::int8_t* scratch_q,
-                                      float* out) {
+                                      float* out, Fp16Conv conv) {
   QuantResult result;
   result.elements = count;
   if (count == 0) return result;
 
+  // Decode a chunk of source elements into a stack buffer. Only the *decoding* differs
+  // between modes (and both decoders are exact), so the quantization arithmetic below
+  // — and therefore the int8 output — is identical in scalar and F16C mode.
+  constexpr std::uint64_t kChunk = 256;
+  float decoded[kChunk];
+  const auto decode_chunk = [&](std::uint64_t start, std::uint64_t n) {
+    if (src_dtype == DType::Fp32) {
+      std::memcpy(decoded, src + (src_element_offset + start) * sizeof(float),
+                  static_cast<std::size_t>(n) * sizeof(float));
+    } else {
+      half_to_float_batch(reinterpret_cast<const std::uint16_t*>(
+                              src + (src_element_offset + start) * sizeof(std::uint16_t)),
+                          decoded, static_cast<std::size_t>(n), conv);
+    }
+  };
+
   float absmax = 0.0f;
-  for (std::uint64_t i = 0; i < count; ++i) {
-    const float v = load_element(src, src_element_offset + i, src_dtype);
-    absmax = std::max(absmax, std::fabs(v));
+  for (std::uint64_t start = 0; start < count; start += kChunk) {
+    const std::uint64_t n = std::min(kChunk, count - start);
+    decode_chunk(start, n);
+    for (std::uint64_t i = 0; i < n; ++i) absmax = std::max(absmax, std::fabs(decoded[i]));
   }
   // Symmetric scale: absmax maps to +127. An all-zero block gets scale 0 and
   // dequantizes back to exactly 0 (documented edge case).
@@ -177,19 +251,24 @@ QuantResult quantize_dequantize_block(const std::byte* src, std::uint64_t src_el
   result.scale = scale;
 
   double abs_error_sum = 0.0;
-  for (std::uint64_t i = 0; i < count; ++i) {
-    const float v = load_element(src, src_element_offset + i, src_dtype);
-    std::int32_t q = 0;
-    if (scale != 0.0f) {
-      q = static_cast<std::int32_t>(std::lround(v / scale));
-      q = std::clamp(q, -127, 127);
+  for (std::uint64_t start = 0; start < count; start += kChunk) {
+    const std::uint64_t n = std::min(kChunk, count - start);
+    decode_chunk(start, n);
+    for (std::uint64_t j = 0; j < n; ++j) {
+      const std::uint64_t i = start + j;
+      const float v = decoded[j];
+      std::int32_t q = 0;
+      if (scale != 0.0f) {
+        q = static_cast<std::int32_t>(std::lround(v / scale));
+        q = std::clamp(q, -127, 127);
+      }
+      scratch_q[i] = static_cast<std::int8_t>(q);
+      const float restored = static_cast<float>(scratch_q[i]) * scale;
+      out[i] = restored;
+      const float err = std::fabs(restored - v);
+      abs_error_sum += static_cast<double>(err);
+      result.max_abs_error = std::max(result.max_abs_error, err);
     }
-    scratch_q[i] = static_cast<std::int8_t>(q);
-    const float restored = static_cast<float>(scratch_q[i]) * scale;
-    out[i] = restored;
-    const float err = std::fabs(restored - v);
-    abs_error_sum += static_cast<double>(err);
-    result.max_abs_error = std::max(result.max_abs_error, err);
   }
   result.mean_abs_error = abs_error_sum / static_cast<double>(count);
   return result;

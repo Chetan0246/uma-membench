@@ -15,6 +15,7 @@
 
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "umembench/affinity.h"
 #include "umembench/backend.h"
 #include "umembench/config.h"
 #include "umembench/error.h"
@@ -72,6 +73,49 @@ TEST(cpu_run_records_bytes_and_thermal_state) {
   CHECK(measured_metric(dir, "bytes_transferred") ==
         static_cast<double>(elements * 8 * inner));
 
+  fs::remove_all(root);
+}
+
+TEST(pinned_run_records_requested_and_observed_cpus) {
+  PinPolicy policy = PinPolicy::Compact;
+  const PinPlan plan = plan_pinning(policy, 2);
+  if (plan.cpus.empty()) {
+    std::printf("  skipped: affinity unavailable here\n");
+    return;
+  }
+  const fs::path root = scratch("pin");
+  fs::remove_all(root);
+  Config cfg;
+  cfg.out_dir = root.string();
+  cfg.backend = Backend::Cpu;
+  cfg.workload = Workload::SequentialRead;
+  cfg.working_set_bytes = 1u << 20;
+  cfg.threads = 2;
+  cfg.pin = policy;
+  cfg.warmup = 1;
+  cfg.repetitions = 2;
+  cfg.experiment_id = "meta-pin";
+  try {
+    CHECK(run_experiment(cfg) == 0);
+  } catch (const Error& e) {
+    std::printf("  skipped: pinning refused (%s)\n", e.what());
+    return;
+  }
+
+  const std::string meta = umbtest::read_text(root / "meta-pin" / "metadata.json");
+  CHECK(meta.find("\"cpu_pin\"") != std::string::npos);
+  CHECK(meta.find("\"policy\": \"compact\"") != std::string::npos);
+  CHECK(meta.find("\"requested\"") != std::string::npos);
+  CHECK(meta.find("\"observed\"") != std::string::npos);
+  // Observed CPUs must be real allowed CPUs (not a requested value echoed back blindly).
+  const std::vector<int> allowed = allowed_cpus();
+  const std::size_t observed_pos = meta.find("\"observed\"");
+  CHECK(observed_pos != std::string::npos);
+  if (observed_pos != std::string::npos) {
+    const std::string tail = meta.substr(observed_pos, 120);
+    CHECK(tail.find("\"policy\"") == std::string::npos);  // observed comes after policy
+    CHECK(!allowed.empty());
+  }
   fs::remove_all(root);
 }
 

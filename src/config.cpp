@@ -91,7 +91,7 @@ std::uint64_t required_memory_bytes(const Config& cfg) {
 std::vector<std::string_view> valid_keys() {
   return {"name",       "experiment_id", "out",     "backend",   "workload",
           "pattern",    "working_set",   "stride",  "threads",   "warmup",
-          "repetitions", "seed",         "max_size", "accumulators", "vulkan_device",
+          "repetitions", "seed",         "max_size", "accumulators", "pin", "vulkan_device",
           "allow_software_vulkan", "force"};
 }
 
@@ -193,6 +193,11 @@ void apply_kv(Config& cfg, std::string_view key_in, std::string_view value_in) {
     cfg.max_size_bytes = parse_size(value, key);
   } else if (key == "accumulators") {
     cfg.accumulators = to_int(value, key);
+  } else if (key == "pin") {
+    if (!parse_pin_policy(value, cfg.pin)) {
+      throw Error(ErrorCode::Config,
+                  "pin must be none|physical|compact, got '" + value + "'");
+    }
   } else if (key == "vulkan_device") {
     cfg.vulkan_device_index = to_int(value, key);
   } else if (key == "allow_software_vulkan") {

@@ -326,6 +326,35 @@ plus the CTest end-to-end analysis run. No raw experimental data was modified: t
 `samples/` are untouched, and the metadata changes above apply to *future* runs (older directories
 simply lack the new `thermal` block, which the analysis treats as "not recorded").
 
+## 17b. Addendum — findings from implementing M4 (SPEC_M4_M5.md)
+
+Two further defects were found while implementing the M4 milestones, both in code that the first
+audit pass had accepted:
+
+**Finding A (High) — resolved.** `uma-bench kv` silently ignored flags whose value equalled the
+default whenever `--profile` was used.
+
+* Location: `src/cli.cpp` (`parse_kv_cli`): the profile was loaded *after* the flag loop, and the
+  code then tried to re-apply "anything that differs from the default" by comparing against the
+  default values.
+* Distortion: `--fp16-conv scalar` (default is `auto`) and `--threads 0` were discarded, so a run
+  recorded `fp16_conv: f16c` while the operator believed they had asked for the reference path.
+  Reproducibility and configuration honesty both broken.
+* Correction: the profile is loaded in a pre-scan *before* the flags, and every flag is applied
+  directly — no default comparison anywhere. Regression test:
+  `tests/test_cli.cpp::kv_fp16_conv_and_sweep_flags`.
+
+**Finding B (High) — resolved.** Two runs that differed only in a configuration field shared one
+experiment id, so one silently replaced the other (`--force`) or collided.
+
+* Location: `src/runner.cpp` (`make_experiment_id`) and `src/kv/kv_experiment.cpp`.
+* Distortion: `--pin physical` vs `none`, `--accumulators 1` vs `4`, and `--fp16-conv scalar` vs
+  `f16c` all produced the same directory name; the results of the first run were lost, and the
+  remaining directory's metadata disagreed with the command that "produced" it.
+* Correction: the id now includes the pin policy (and the KV id the FP16 decode mode and the
+  selectivity), and the hash covers accumulators. Regression coverage: pinning/`fp16_conv` are
+  asserted in `tests/test_metadata_consistency.cpp` and the sweep tests.
+
 ## 18. Remaining risks (not resolved here, by design)
 
 1. **No hardware counters.** No DRAM traffic, bank-conflict or stall attribution is possible in an

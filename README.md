@@ -49,7 +49,13 @@ ctest --test-dir build --output-on-failure      # ~2 s
 # KV-shaped workloads (synthetic; geometry from a checked-in profile)
 ./build/uma-bench kv --profile experiments/kv_profiles/llama3_8b_4k.json --op gather --threads 8
 ./build/uma-bench kv --op scan --tokens 4096 --layers 32 --kv-heads 8 --head-dim 128 \
-    --dtype fp16 --block-tokens 16 --threads 8 --out results/kv
+    --dtype fp16 --block-tokens 16 --threads 8 --pin physical --out results/kv
+
+# KV size x selectivity sweep (pinned, FP16 decode path recorded per run)
+./build/uma-bench kv --profile experiments/kv_profiles/llama3_8b_4k.json --op gather \
+    --pin physical --threads 8 --sweep-tokens 256,1024,4096 \
+    --sweep-selectivity 0.01,0.05,0.25 --out results/kv-sweep
+./scripts/kv_cpu_sweep.sh ./build/uma-bench samples/kv-sweep
 ./scripts/kv_matrix.sh ./build/uma-bench samples/kv
 
 # Full research report (pandas + matplotlib): tables, figures, Markdown, JSON
@@ -185,13 +191,16 @@ validation rules are defined in [docs/kv_workload_model.md](docs/kv_workload_mod
 Every run compares its outputs against a single-threaded reference (XOR folds, bitwise scores, index
 arrays, `memcmp`, the exact int8 intermediate) and reports allocation/init/reference/verify time in
 separate phases. FP16 is a *storage* format (binary16 storage, FP32 arithmetic); `bf16`/`fp8`/int8
-*storage* are rejected with a message naming what is supported. Nothing here claims to reproduce a
+*storage* are rejected with a message naming what is supported. Decoding uses `_mm256_cvtph_ps`
+(8 lanes) with a fused-multiply-add accumulation in `f16c` mode, and a scalar decoder in `scalar`
+mode; both decode bitwise-identically and `--fp16-conv` records which path a run used. Nothing here claims to reproduce a
 real model's KV behaviour — see the doc's scope statement.
 
 Saved sample: [`samples/kv/`](samples/kv/) — 15 runs, all matching their reference. Headline:
 scan ≈ 23 GB/s and gather ≈ 31 GB/s useful at a 256 MiB pool; top-k is a 2.2 ms latency operation
-touching 0.03 MiB; `block_scoring` on fp16 storage is conversion-bound (5.7 GB/s vs 22.2 GB/s for
-fp32 at identical element counts), which the doc states explicitly instead of calling it bandwidth.
+touching 0.03 MiB; `block_scoring` on fp16 storage was conversion-bound before M4 (5.6 GB/s); the vectorised
+decode now reaches 23.6 GB/s (scalar mode still measures 5.6 GB/s, which is the honest cost of the
+reference decoder).
 
 ## Analysis pipeline
 
@@ -254,7 +263,8 @@ measurement cannot be mistaken for data. `ctest` additionally asserts all of thi
 
 | Option | Default | Notes |
 |---|---|---|
-| `UMB_MARCH` | `x86-64-v3` | explicit `-march`; `native` is **rejected** (GCC maps this Zen 5 part to znver4, and `native` is not reproducible) |
+| `UF16C` / `--fp16-conv` | `auto` | KV FP16 decode path (`auto|f16c|scalar`); resolved value is recorded per run |
+| `UMB_MARCH` | `x86-64-v3` | explicit `-march`; `native` is **rejected** because it is not reproducible across machines. (GCC resolves this Zen 4 Hawk Point part to `znver4`, which is correct — see `docs/environment_report.md` §6.) |
 | `UMB_ENABLE_VULKAN` | `ON` | `OFF` builds a guaranteed CPU-only binary; the GPU backend then reports why |
 | `UMB_BUILD_TESTS` | `ON` | builds `umb_tests` |
 

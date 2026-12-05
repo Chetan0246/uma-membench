@@ -427,6 +427,21 @@ void write_metadata(std::ostream& out, const Config& cfg, const HardwareSnapshot
   }
   j.end_array();
 
+  if (outcome.has_cpu_pin) {
+    j.begin_object("cpu_pin");
+    j.field_str("policy", outcome.cpu_pin.policy);
+    j.field_str("source", outcome.cpu_pin.source);
+    j.begin_array("requested");
+    for (const int cpu : outcome.cpu_pin.requested) j.element_uint(static_cast<unsigned>(cpu));
+    j.end_array();
+    j.begin_array("observed");
+    for (const int cpu : outcome.cpu_pin.observed) {
+      if (cpu >= 0) j.element_uint(static_cast<unsigned>(cpu));
+    }
+    j.end_array();
+    j.end_object();
+  }
+
   if (outcome.has_thermal) {
     const auto thermal_block = [&j](std::string_view name, const ThermalSample& t) {
       j.begin_object(name);
@@ -465,6 +480,7 @@ void write_metadata(std::ostream& out, const Config& cfg, const HardwareSnapshot
     j.field_str("op", k.op);
     j.field_str("dtype", k.dtype);
     j.field_str("access", k.access);
+    j.field_str("fp16_conv", k.fp16_conv);
     j.begin_object("geometry");
     j.field_uint("tokens", k.tokens);
     j.field_uint("layers", k.layers);

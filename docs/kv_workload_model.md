@@ -68,9 +68,20 @@ Consequences that matter when reading a result:
 | `bf16`, `fp8`, `int8` storage | **not supported** (rejected with a message naming the supported set) | — | — |
 
 `fp16` is deliberately a *storage* format: values are stored as binary16 and converted to float
-for arithmetic. Conversions use the hardware instruction when the build has F16C
-(`-march=x86-64-v3` does) and a software implementation otherwise; both are exact for every
-binary16 value, so they cannot change results. The software `float_to_half` is used for storing and
+for arithmetic. Two decode paths exist, selected by `--fp16-conv auto|f16c|scalar` and recorded as
+`metadata.kv.fp16_conv`:
+
+| mode | decode | accumulation in `scoring` |
+|---|---|---|
+| `f16c` | `_mm256_cvtph_ps`, eight values per instruction (requires `__F16C__`+`__AVX2__`, e.g. `-march=x86-64-v3`) | 8-wide fused multiply-add |
+| `scalar` | `half_to_float` per element — the reference decoder used by validation | four independent scalar lanes |
+| `auto` | `f16c` when compiled in, else `scalar` | — |
+
+Both decoders are exact for every binary16 value, so the **decoded floats are bitwise identical**
+(asserted exhaustively over all finite patterns in `tests/test_kv_ops.cpp`). The F16C `scoring`
+path rounds once per fused multiply-add instead of twice, so its scores can differ from scalar mode
+in the last ULPs; the deviation is bounded (< 1e-5 relative) by test, and a run is always validated
+against the reference *in its own mode*. The software `float_to_half` is used for storing and
 implements round-to-nearest-even explicitly, so on-disk content does not depend on the FPU rounding
 mode.
 
@@ -237,10 +248,10 @@ Interpretation, with the caveats that matter:
 
 * **Scan and gather are memory-bound** (23–32 GB/s useful). Gathering 5 % of the pool reaches
   ~31 GB/s because the destination is small and contiguous.
-* **`block_scoring` is conversion-bound on fp16 storage**, not memory-bound. Measured evidence: at
-  the same element count, fp32 storage gives **22.2 GB/s** while fp16 gives **5.5 GB/s** — the
-  scalar binary16→float32 conversion costs ~1 element/cycle. A vectorized conversion would remove
-  that, and until it lands the scoring number must not be read as a memory rate (§11).
+* **`block_scoring` on fp16 storage**: the scalar decode path measures **5.6 GB/s** (it is the
+  reference decoder, ~1 element/cycle), while the 8-wide F16C path reaches **23.6 GB/s** — the same
+  ballpark as fp32 storage (22.2 GB/s). Both are recorded; which one a run used is in
+  `metadata.kv.fp16_conv`. Quote the mode with the number.
 * **`topk_selection` is a latency operation**: 2.2 ms over 8192 blocks (~270 ns/block), touching
   0.03 MiB. It is not comparable on a GB/s axis, which is why the plot has a separate panel.
 * **`metadata_traversal` is metadata-bound**: 0.12 MiB in ~22 µs, and `cv = 0.50` shows how little
@@ -266,9 +277,8 @@ Interpretation, with the caveats that matter:
 ## 11. Limitations and roadmap
 
 * Line/frame and token padding are allocated; a partial last block inflates `pool_bytes` slightly.
-* `fp16` conversion is scalar (1 element/cycle) → conversion-bound kernels understate memory
-  capability. Vectorized conversion (8 elements per instruction) is the next improvement; it will
-  be validated the same way (reference comparison), not assumed.
+* `scalar` mode is the reference decoder and is conversion-bound by design; use `--fp16-conv f16c`
+  for a memory-bound measurement and quote the mode.
 * Top-k is a full `partial_sort` over block scores — adequate for thousands of blocks, not tuned
   for millions.
 * Gather/compaction copy whole blocks; no scatter/gather of individual tokens.
@@ -295,6 +305,12 @@ PYTHONPATH=python python3 -m uma_membench kv-plot samples/kv --kind threads --ou
 # a profile round-trip (resolved command line back to JSON)
 ./build/uma-bench kv --op quant --tokens 2048 --print-profile
 ```
+
+Sweeps (M4.4): `--sweep-tokens`, `--sweep-selectivity` and the single-run `--selectivity`
+(`k = max(1, round(selectivity × blocks))`; mutually exclusive with `--selected-blocks`) write
+`<out>/kv-sweep-summary.csv` with one row per executed combination. Combinations that exceed the
+memory budget are **skipped with a message**, never silently shrunk. `--pin none|physical|compact`
+and `--fp16-conv auto|f16c|scalar` apply to single runs and sweeps alike and are recorded per run.
 
 CLI exit codes are the project-wide ones: `0` ok, `1` usage, `2` config, `4` runtime,
 `5` validation failure.

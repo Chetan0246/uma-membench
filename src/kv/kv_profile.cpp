@@ -118,6 +118,13 @@ Spec load_profile_json(const std::string& path) {
     if (r.has("seed")) spec.seed = r.at("seed").as_uint("run.seed");
     if (r.has("max_size")) spec.max_size_bytes = parse_size_or_number(r.at("max_size"), "run.max_size");
     if (r.has("validate")) spec.validate = r.at("validate").as_bool("run.validate");
+    if (r.has("fp16_conv")) {
+      const std::string conv = r.at("fp16_conv").as_string("run.fp16_conv");
+      if (!parse_fp16_conv(conv, spec.fp16_conv)) {
+        throw Error(ErrorCode::Config,
+                    "JSON: unknown run.fp16_conv '" + conv + "' (auto, f16c or scalar)");
+      }
+    }
   }
 
   validate(spec, where);
@@ -150,7 +157,8 @@ std::string spec_to_json(const Spec& spec) {
   os << "    \"repetitions\": " << spec.repetitions << ",\n";
   os << "    \"seed\": " << spec.seed << ",\n";
   os << "    \"max_size\": " << spec.max_size_bytes << ",\n";
-  os << "    \"validate\": " << (spec.validate ? "true" : "false") << "\n";
+  os << "    \"validate\": " << (spec.validate ? "true" : "false") << ",\n";
+  os << "    \"fp16_conv\": \"" << to_string(spec.fp16_conv) << "\"\n";
   os << "  },\n";
   os << "  \"derived\": {\n";
   os << "    \"blocks\": " << g.blocks() << ",\n";

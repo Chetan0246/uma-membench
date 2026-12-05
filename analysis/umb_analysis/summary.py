@@ -125,6 +125,8 @@ def inventory_table(experiments: Iterable[Experiment]) -> pd.DataFrame:
                 "metrics": ",".join(experiment.metrics()),
                 "kv_op": kv.get("op", ""),
                 "kv_dtype": kv.get("dtype", ""),
+                "kv_fp16_conv": kv.get("fp16_conv", ""),
+                "pin": (metadata.get("cpu_pin") or {}).get("policy", "none"),
                 "contention_mode": contention.get("mode", ""),
                 "contention_scenario": contention.get("scenario", ""),
                 "march": software.get("march", ""),

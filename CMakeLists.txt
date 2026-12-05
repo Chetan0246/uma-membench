@@ -91,12 +91,14 @@ add_library(umembench_core STATIC
   src/runner.cpp
   src/cli.cpp
   src/thermal.cpp
+  src/affinity.cpp
   src/contention.cpp
   src/kv/kv_model.cpp
   src/kv/kv_math.cpp
   src/kv/kv_ops.cpp
   src/kv/kv_profile.cpp
   src/kv/kv_experiment.cpp
+  src/kv/kv_sweep.cpp
   src/kv/json_lite.cpp
   src/backends/cpu_backend.cpp
   src/backends/vulkan_backend.cpp

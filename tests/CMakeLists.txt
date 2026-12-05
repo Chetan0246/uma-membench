@@ -1,9 +1,11 @@
 add_executable(umb_tests
   main.cpp
+  test_affinity.cpp
   test_cli.cpp
   test_json_lite.cpp
   test_kv_experiment.cpp
   test_kv_model.cpp
+  test_kv_sweep.cpp
   test_kv_ops.cpp
   test_metadata_consistency.cpp
   test_parallel_reps.cpp

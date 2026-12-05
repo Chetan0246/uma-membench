@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "umembench/affinity.h"
 #include "umembench/config.h"
 #include "umembench/hardware.h"
 #include "umembench/types.h"
@@ -45,6 +46,10 @@ struct RunSpec {
   /// both streams' measured windows start together. The residual spread is recorded.
   std::function<void()>* gate_warmup = nullptr;
   std::function<void()>* gate_measured = nullptr;
+
+  /// Out-parameter: where the worker threads actually ran. A backend must fill this when
+  /// affinity was requested, so the metadata can show requested vs observed CPUs.
+  PinReport* pin = nullptr;
 };
 
 /// Sink for raw rows. Called from the runner's thread only, in emission order.

@@ -324,6 +324,8 @@ RunOutcome run_concurrent_once(const Config& cpu_cfg, const Config& gpu_cfg,
   cpu_spec.inner_passes = &cpu_inner;
   cpu_spec.gate_warmup = &cpu_warmup_gate;
   cpu_spec.gate_measured = &cpu_measured_gate;
+  PinReport cpu_pin_report;
+  cpu_spec.pin = &cpu_pin_report;
 
   RunSpec gpu_spec;
   gpu_spec.cfg = &gpu_cfg;
@@ -374,6 +376,10 @@ RunOutcome run_concurrent_once(const Config& cpu_cfg, const Config& gpu_cfg,
   outcome.contention.gpu_sclk_measured_max_mhz = clocks.gpu_sclk_max_mhz;
   outcome.contention.run_energy_joules =
       energy_delta_joules(outcome.contention.thermal_before, outcome.contention.thermal_after);
+  if (!cpu_pin_report.requested.empty() || cpu_pin_report.policy != "none") {
+    outcome.has_cpu_pin = true;
+    outcome.cpu_pin = cpu_pin_report;
+  }
   outcome.contention.sync_warmup_wait_us = warmup_gate.skew_us();
   outcome.contention.sync_measured_skew_us = measured_gate.skew_us();
   if (measured_skew_us != nullptr) *measured_skew_us = measured_gate.skew_us();
@@ -985,6 +991,10 @@ void apply_contention_kv(ContentionPlan& plan, const std::string& key,
     plan.randomize_order = to_bool(value);
   } else if (k == "scenario") {
     plan.scenario = value;
+  } else if (k == "pin") {
+    if (!parse_pin_policy(value, plan.cpu.pin)) {
+      throw Error(ErrorCode::Config, "pin must be none|physical|compact, got '" + value + "'");
+    }
   } else if (k == "out") {
     plan.out_dir = value;
   } else if (k == "force") {
@@ -994,7 +1004,7 @@ void apply_contention_kv(ContentionPlan& plan, const std::string& key,
                 "unknown contention config key '" + key +
                     "'; valid keys: cpu_workload cpu_size cpu_stride cpu_seed cpu_accumulators "
                     "gpu_workload gpu_size gpu_stride gpu_seed threads warmup repetitions "
-                    "cooldown_ms sets order_seed randomize_order scenario out force");
+                    "cooldown_ms sets order_seed randomize_order pin scenario out force");
   }
 }
 

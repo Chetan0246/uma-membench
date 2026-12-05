@@ -9,8 +9,10 @@ import json
 import sys
 from pathlib import Path
 
-REPO = Path(sys.argv[1]).resolve()
-OUT = Path(sys.argv[2]).resolve()
+_here = Path(__file__).resolve()
+REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else _here.parents[2]
+OUT = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2
+       else _here.parents[2] / "build" / "analysis-report")
 DATASET = REPO / "analysis" / "tests" / "data" / "SYNTHETIC_DEMO"
 
 

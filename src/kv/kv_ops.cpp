@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__F16C__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "umembench/kv.h"
 
 namespace umb::kv {
@@ -69,6 +73,36 @@ std::uint64_t fold_elements(const std::byte* region, std::uint64_t first, std::u
 
 /// Sum of squares for one block, accumulated serially in element order so the score
 /// is independent of thread count (each block is owned by exactly one worker).
+#if defined(__F16C__) && defined(__AVX2__)
+/// Sum of squares for one FP16 block, eight elements per iteration.
+///
+/// Decoding with `_mm256_cvtph_ps` instead of one scalar `vcvtph2ps` per element, and
+/// accumulating with a fused multiply-add, is what closes the gap to the FP32 path
+/// (disassembly before the change showed only scalar `vcvtph2ps %xmm` in the binary).
+/// The horizontal sum is in a fixed order, so a block's score is reproducible; it
+/// differs from the scalar path by a few ULPs because FMA rounds once, which is why the
+/// scalar mode is kept and cross-mode agreement is asserted within a tolerance.
+float block_score_f16c(const std::byte* base, std::uint64_t count) {
+  const auto* halves = reinterpret_cast<const std::uint16_t*>(base);
+  __m256 acc = _mm256_setzero_ps();
+  std::uint64_t i = 0;
+  for (; i + 8 <= count; i += 8) {
+    const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(halves + i));
+    const __m256 v = _mm256_cvtph_ps(packed);
+    acc = _mm256_fmadd_ps(v, v, acc);
+  }
+  __m128 sum128 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+  sum128 = _mm_hadd_ps(sum128, sum128);
+  sum128 = _mm_hadd_ps(sum128, sum128);
+  float sum = _mm_cvtss_f32(sum128);
+  for (; i < count; ++i) {
+    const float v = half_to_float(halves[i]);
+    sum += v * v;
+  }
+  return sum;
+}
+#endif
+
 /// Sum of squares for one block.
 ///
 /// Four independent lanes, summed in a fixed order at the end: with a single
@@ -78,7 +112,14 @@ std::uint64_t fold_elements(const std::byte* region, std::uint64_t first, std::u
 /// serially by one worker, so results stay deterministic and thread-count
 /// independent.
 float block_score(const std::byte* pool, std::uint64_t element_offset, std::uint64_t count,
-                 DType dtype) {
+                 DType dtype, Fp16Conv conv) {
+#if defined(__F16C__) && defined(__AVX2__)
+  if (dtype == DType::Fp16 && resolve_fp16_conv(conv) == Fp16Conv::F16c) {
+    return block_score_f16c(pool + element_offset * sizeof(std::uint16_t), count);
+  }
+#else
+  (void)conv;
+#endif
   float lane[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   std::uint64_t i = 0;
   if (dtype == DType::Fp32) {
@@ -143,7 +184,8 @@ SliceResult run_op_slice(const Spec& spec, Workspace& ws, std::uint64_t begin,
       auto* scores = reinterpret_cast<float*>(out.scores);
       for (std::uint64_t pos = begin; pos < end; ++pos) {
         const std::uint64_t block = ws.order.empty() ? pos : ws.order[pos];
-        scores[block] = block_score(ws.pool, block * per_block, per_block, g.dtype);
+        scores[block] =
+            block_score(ws.pool, block * per_block, per_block, g.dtype, spec.fp16_conv);
         ++result.blocks;
         result.elements += per_block;
       }
@@ -203,7 +245,7 @@ SliceResult run_op_slice(const Spec& spec, Workspace& ws, std::uint64_t begin,
         const std::uint64_t block = ws.selected[i];
         const QuantResult q = quantize_dequantize_block(
             ws.pool, block * per_block, g.dtype, per_block, out.quant_i8 + i * per_block,
-            out.quant_out + i * per_block);
+            out.quant_out + i * per_block, spec.fp16_conv);
         result.quant_error_sum += q.mean_abs_error * static_cast<double>(q.elements);
         result.quant_scale_sum += static_cast<double>(q.scale);
         result.quant_max_error = std::max(result.quant_max_error, q.max_abs_error);

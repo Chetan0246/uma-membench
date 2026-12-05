@@ -29,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include "umembench/affinity.h"
 #include "umembench/backend.h"
 #include "umembench/config.h"
 #include "umembench/error.h"
@@ -242,9 +243,11 @@ using RepTiming = parallel::RepTiming;
 template <typename Body>
 std::vector<RepTiming> run_parallel(int threads, int total_reps, int warmup_reps,
                                     std::function<void()>* gate_warmup,
-                                    std::function<void()>* gate_measured, Body&& body) {
+                                    std::function<void()>* gate_measured, Body&& body,
+                                    const std::vector<int>* pin_cpus = nullptr,
+                                    std::vector<int>* observed_cpus = nullptr) {
   return parallel::run_repetitions(threads, total_reps, warmup_reps, gate_warmup, gate_measured,
-                                   std::forward<Body>(body));
+                                   std::forward<Body>(body), pin_cpus, observed_cpus);
 }
 
 struct BufferPair {
@@ -285,6 +288,18 @@ void CpuBackend::run(const RunSpec& spec, const EmitFn& emit) {
   const std::uint64_t elements = element_count(cfg.working_set_bytes, stride);
   const std::uint64_t inner_passes =
       std::max<std::uint64_t>(1, (kMinElementsPerRepetition + elements - 1) / elements);
+
+  // Affinity is planned before anything is allocated so that the first touch also
+  // happens on the assigned CPU, and the decision is recorded even if the run fails.
+  PinPlan pin_plan = plan_pinning(cfg.pin, threads);
+  std::vector<int> observed(static_cast<std::size_t>(threads), -1);
+  const std::vector<int>* pin_cpus = pin_plan.cpus.empty() ? nullptr : &pin_plan.cpus;
+  if (spec.pin != nullptr) {
+    spec.pin->policy = std::string(to_string(cfg.pin));
+    spec.pin->source = pin_plan.source;
+    spec.pin->requested = pin_plan.cpus;
+    spec.pin->observed.assign(static_cast<std::size_t>(threads), -1);
+  }
 
   // ---- prepare: allocation ------------------------------------------------
   BufferPair buffers;
@@ -369,7 +384,7 @@ void CpuBackend::run(const RunSpec& spec, const EmitFn& emit) {
                            [&](int tid, int /*rep*/) {
       return chase_region(buffers.a, regions[static_cast<std::size_t>(tid)],
                           hops[static_cast<std::size_t>(tid)]);
-    });
+    }, pin_cpus, &observed);
 
     for (int rep = 0; rep < total_reps; ++rep) {
       const bool warm = rep < cfg.warmup;
@@ -407,6 +422,7 @@ void CpuBackend::run(const RunSpec& spec, const EmitFn& emit) {
       }
     }
     emit_row(finalize_record(verify_timer.elapsed_s() * 1e3, true, checked));
+    if (spec.pin != nullptr) spec.pin->observed = observed;
     return;
   }
 
@@ -462,7 +478,7 @@ void CpuBackend::run(const RunSpec& spec, const EmitFn& emit) {
       }
     }
     return acc;
-  });
+  }, pin_cpus, &observed);
 
   // ---- emit rows, verifying reads as they arrive -------------------------
   const std::uint64_t expected_rep_sum = expected_read_sum * inner_passes;
@@ -560,6 +576,8 @@ void CpuBackend::run(const RunSpec& spec, const EmitFn& emit) {
                     "); the reported throughput would be meaningless");
   }
   emit_row(finalize_record(verify_ms, true, elements));
+
+  if (spec.pin != nullptr) spec.pin->observed = observed;
 }
 
 }  // namespace

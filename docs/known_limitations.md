@@ -26,7 +26,8 @@ generated report.
 
 ## 2. Clocks and affinity are recorded, not controlled
 
-* **What**: no `cpupower`, no `taskset`, no `mlock`, no NUMA policy, no thermal steady state.
+* **What**: no frequency pinning (`cpupower`), no `mlock`, no NUMA policy, no thermal steady state.
+  Thread affinity is available since M4.3 (`--pin`), but off by default.
 * **Consequence**: run-to-run variation is real (`cv` is reported for every statistic) and a
   cross-run comparison carries clock differences. Since the audit, every run records
   `metadata.thermal.{before,after}` (CPU/iGPU frequency, temperatures, package energy) and contention
@@ -67,12 +68,16 @@ generated report.
 
 ## 6. FP16 storage, not FP16 arithmetic
 
-* **What**: FP16 is an IEEE binary16 *storage* format converted to float32 for arithmetic (F16C
-  instruction when available, software otherwise, both exact).
-* **Consequence**: conversion throughput, not memory, limits some fp16 kernels: `block_scoring`
-  measured 5.5 GB/s on fp16 versus 22.2 GB/s on fp32 at identical element counts. That number must
-  not be read as a memory rate.
-* **To remove**: vectorised conversion (8 elements per instruction) in the KV kernels (roadmap 4.7).
+* **What**: FP16 is an IEEE binary16 *storage* format converted to float32 for arithmetic. Two
+  decode paths exist and are recorded per run as `metadata.kv.fp16_conv`: `f16c` (8 lanes via
+  `_mm256_cvtph_ps`, fused-multiply-add accumulation) and `scalar` (the reference decoder, one
+  element at a time).
+* **Consequence (resolved in M4.2)**: `block_scoring` used to be conversion-bound at ~5.6 GB/s on
+  fp16 versus 22.2 GB/s on fp32. With the vectorised decode it reaches ~23.6 GB/s; the `scalar` mode
+  still measures ~5.6 GB/s and that is the honest cost of the reference path, not a memory rate.
+* **Residual**: the two modes decode bitwise-identically, but `f16c` accumulates with FMA, so scores
+  differ in the last ULPs (bounded by `tests/test_kv_ops.cpp::scoring_agrees_between_decode_modes_within_rounding`).
+  Do not compare absolute scores across modes; compare rates.
 
 ## 7. Definitions that a reader must not mistake for hardware facts
 

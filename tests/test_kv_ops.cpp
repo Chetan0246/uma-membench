@@ -1,6 +1,7 @@
 // KV kernels vs their reference implementations, plus determinism across thread
 // counts and a negative test that a corrupted buffer is actually detected.
 
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -193,6 +194,80 @@ TEST(quantization_reports_bounded_error) {
   CHECK(outcome.quant.scale > 0.0f);
   CHECK(outcome.quant.max_abs_error <= outcome.quant.scale * 0.5f + 1e-6f);
   CHECK(outcome.quant.mean_abs_error <= static_cast<double>(outcome.quant.max_abs_error) + 1e-9);
+}
+
+TEST(f16c_and_scalar_decode_are_bit_identical) {
+  if (!fp16_f16c_available()) {
+    std::printf("  skipped: build has no F16C/AVX2\n");
+    return;
+  }
+  // Every finite binary16 pattern: normals, subnormals, zeros, negatives. NaN payloads
+  // are excluded because NaN != NaN would make the comparison meaningless (and the
+  // decoders are allowed to differ in payload propagation).
+  std::vector<std::uint16_t> halves;
+  halves.reserve(65536);
+  for (std::uint32_t bits = 0; bits <= 0xFFFFu; ++bits) {
+    const auto value = static_cast<std::uint16_t>(bits);
+    const bool is_nan = ((bits >> 10) & 0x1Fu) == 0x1Fu && (bits & 0x3FFu) != 0;
+    if (!is_nan) halves.push_back(value);
+  }
+  std::vector<float> scalar(halves.size());
+  std::vector<float> vectorised(halves.size());
+  half_to_float_batch(halves.data(), scalar.data(), halves.size(), Fp16Conv::Scalar);
+  half_to_float_batch(halves.data(), vectorised.data(), halves.size(), Fp16Conv::F16c);
+  std::size_t mismatches = 0;
+  for (std::size_t i = 0; i < halves.size(); ++i) {
+    // Bitwise comparison, including the sign of zero.
+    if (std::memcmp(&scalar[i], &vectorised[i], sizeof(float)) != 0) ++mismatches;
+  }
+  CHECK(mismatches == 0);
+  CHECK(halves.size() == 65536 - 2046);  // 2^15 sign x 2^10 mantissa NaN patterns
+}
+
+TEST(every_op_verifies_in_both_decode_modes) {
+  for (const Fp16Conv conv : {Fp16Conv::Scalar, Fp16Conv::F16c}) {
+    for (const Op op : kAllOps) {
+      Spec spec = make_spec(op, DType::Fp16);
+      spec.fp16_conv = conv;
+      Harness h(spec);
+      const OpOutcome got = run_op(spec, h.ws, 2);
+      const OpOutcome expected = run_op_reference(spec, h.ws);
+      const std::string mismatch = compare_outcomes(spec, got, expected, h.ws);
+      if (!mismatch.empty()) {
+        std::printf("  op=%s conv=%s: %s\n", std::string(to_string(op)).c_str(),
+                    std::string(to_string(conv)).c_str(), mismatch.c_str());
+      }
+      CHECK(mismatch.empty());
+    }
+  }
+}
+
+TEST(scoring_agrees_between_decode_modes_within_rounding) {
+  if (!fp16_f16c_available()) return;
+  // The F16C path uses fused multiply-add, so scores differ from the scalar path in the
+  // last ULPs - documented, and bounded here. The *decoded values* are bit-identical
+  // (previous test), so this tolerance only covers accumulation.
+  Spec scalar = make_spec(Op::BlockScoring, DType::Fp16);
+  scalar.fp16_conv = Fp16Conv::Scalar;
+  Harness a(scalar);
+  run_op(scalar, a.ws, 1);
+
+  Spec f16c = scalar;
+  f16c.fp16_conv = Fp16Conv::F16c;
+  Harness b(f16c);
+  run_op(f16c, b.ws, 1);
+
+  const std::uint64_t blocks = scalar.geometry.blocks();
+  const auto* sa = reinterpret_cast<const float*>(a.ws.scores);
+  const auto* sb = reinterpret_cast<const float*>(b.ws.scores);
+  double worst = 0.0;
+  for (std::uint64_t i = 0; i < blocks; ++i) {
+    const double rel = std::fabs(static_cast<double>(sa[i]) - static_cast<double>(sb[i])) /
+                       std::max(1e-9, std::fabs(static_cast<double>(sa[i])));
+    worst = std::max(worst, rel);
+  }
+  std::printf("  worst relative score difference: %.3g\n", worst);
+  CHECK(worst < 1e-5);
 }
 
 TEST(scan_and_metadata_folds_are_position_sensitive) {

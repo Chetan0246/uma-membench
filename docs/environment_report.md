@@ -547,12 +547,21 @@ $ gcc -march=native -Q --help=target | grep -E "march=|mtune="
   -mtune=  znver4
 
 $ echo 'int main(){return 0;}' > /tmp/z.c && gcc -march=znver5 -o /tmp/z /tmp/z.c && echo "znver5 OK"
-znver5 OK
+znver5 OK   # the compiler accepts the flag; it does not prove the CPU is Zen 5
 ```
 
-GCC 16.2.1 maps `-march=native` for this CPU (family 25, model 117) to **`znver4`**, not `znver5` — its CPUID table does not recognise this model as Zen 5. Explicit `-march=znver5` compiles fine and enables the full AVX-512 set.
+GCC 16.2.1 maps `-march=native` for this CPU to **`znver4`**.
 
-This matters: `-march=native` silently produces *not-quite-optimal* code for this machine. For reproducible benchmark builds, pin `-march=` explicitly (`znver4`, `znver5`, or `x86-64-v3`) and **record it in the results**, rather than relying on `native` (which is also non-reproducible across machines). Do not treat `-march=native` and `-march=znver5` as equivalent here.
+**Correction (audit M4.1):** this is *correct*, not a miss. Family 25 decimal is AMD **19h** and
+model 117 decimal is **0x75 = Hawk Point**, i.e. **Zen 4** (Phoenix/Hawk Point are 19h/74h and
+19h/75h; Zen 5 "Strix Point" is family 1Ah / model 24h). An earlier revision of this section
+mistakenly called the part Zen 5 and read the `znver4` mapping as a compiler bug; the CPUID decoding
+above is the evidence that settles it. `-march=znver5` also compiles, but that only proves the
+compiler accepts the flag, not that the silicon is Zen 5.
+
+What actually matters for reproducibility is unchanged: `-march=native` is **not reproducible across
+machines**, so pin `-march=` explicitly (`znver4`, `znver5`, or `x86-64-v3`) and **record it** in the
+results.
 
 ---
 
@@ -593,7 +602,7 @@ ibs_fetch  ibs_op  kprobe  msr  power  power_core  software  tracepoint  uprobe
 
 Notable:
 
-- `cpu` — core PMU (Zen 5 `perfmon_v2`), available per-process.
+- `cpu` — core PMU (AMD 19h, Zen 4 `perfmon_v2`), available per-process.
 - **`ibs_fetch` / `ibs_op`** — AMD Instruction Based Sampling, ideal for precise memory-hierarchy attribution without skid. This is a research-grade facility already present.
 - **`amd_umc_0` / `amd_umc_1`** — **memory-controller** counters. This is the direct route to measuring real DRAM/LPDDR read+write bytes, i.e. exactly what a UMA memory benchmark needs.
 - **`amd_l3`** — L3 cache counters; **`amd_df`** — data fabric counters (cross-die/interconnect traffic).
@@ -795,7 +804,7 @@ Build the benchmark as a **CPU-first, Vulkan-compute-second** project. Treat ROC
 
 **Do this.** Everything needed is already present and unprivileged.
 
-1. **Language/toolchain:** C17 + GCC 16.2.1, CMake 4.3.0 + Ninja. No new dependencies needed. Pin `-march=` explicitly (`znver4` or `x86-64-v3`); **do not use `-march=native`** — it silently resolves to `znver4` on this Zen 5 part and is not reproducible. Record the flag in every result row.
+1. **Language/toolchain:** C17 + GCC 16.2.1, CMake 4.3.0 + Ninja. No new dependencies needed. Pin `-march=` explicitly (`znver4` or `x86-64-v3`); **do not use `-march=native`** — it is not reproducible across machines (on this Zen 4 part it happens to resolve to the correct `znver4`). Record the flag in every result row.
 2. **Workloads:** pointer-chase (latency), STREAM-triad (bandwidth), and strided/streaming kernels at sizes chosen around the *measured* hierarchy: 32 KiB (L1), 1 MiB (L2), 8–16 MiB (L3 knee), and 64 MiB–8 GiB (DRAM). The single 16 MiB L3 means one sharp knee, no CCX steps.
 3. **Huge pages:** THP is `madvise`-only with 0 static pages. Implement `madvise(MADV_HUGEPAGE)` explicitly and report TLB behaviour **both with and without** it — that difference is a real result, not noise.
 4. **Pinning:** `taskset`/`sched_setaffinity` (present) and `chrt` (present). Pin single-thread runs to one core, and multi-thread runs to one thread per physical core `(0,2,4,6,8,10,12,14)` to avoid SMT contention. Report SMT-on vs SMT-off separately.
@@ -841,7 +850,7 @@ Do not install anything that requires changing the kernel command line, the `amd
 1. **DVFS / EPP not controllable without root.** `powersave` + `balance_performance` + boost means clock varies 419–5135 MHz. Mitigation: record state, repeat, report distributions.
 2. **8 MiB memlock hard cap.** Caps pinned GPU/host buffers. Mitigation: prefer GTT/shared allocations; avoid explicit pinning.
 3. **Uncore PMUs need root.** Whole-machine memory-bandwidth attribution while CPU+GPU run together is unavailable unprivileged. Mitigation: per-process `perf` once installed, plus the `/sys` GPU counters.
-4. **`-march=native` → `znver4` on a Zen 5 part.** Silent codegen pessimisation and non-reproducibility. Mitigation: pin `-march=` explicitly.
+4. **`-march=native` is not reproducible.** (It resolves to `znver4` here, which is correct for this Zen 4 part; the problem is that the value depends on the build host.) Mitigation: pin `-march=` explicitly and record it.
 5. **THP is `madvise`-only, 0 static hugepages.** Large-page effects are opt-in per allocation; forgetting `MADV_HUGEPAGE` changes TLB results substantially.
 6. **`/tmp` is tmpfs.** Writing GB-scale traces there consumes benchmarked RAM. Mitigation: write results to `/home`.
 7. **`pcie_aspm=force ... powersupersave`** on the cmdline. Mostly affects peripheral links, but a latency-sensitive or power-sensitive result should note it.

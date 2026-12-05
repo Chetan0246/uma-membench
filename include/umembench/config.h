@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "umembench/affinity.h"
 #include "umembench/types.h"
 
 namespace umb {
@@ -40,6 +41,9 @@ struct Config {
   /// load/cycle and stop responding to cache residency. Recorded in metadata so the
   /// choice is never implicit; see docs/experiment_methodology.md.
   int accumulators = 4;
+  /// Worker affinity. `None` keeps OS scheduling (backward compatible); `Physical` and
+  /// `Compact` pin inside each worker before the warm-up barrier and are recorded.
+  PinPolicy pin = PinPolicy::None;
 
   // safety limits
   std::uint64_t max_size_bytes = kDefaultMaxSizeBytes;  // policy cap per run

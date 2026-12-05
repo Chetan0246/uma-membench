@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "umembench/affinity.h"
 #include "umembench/error.h"
 #include "umembench/timing.h"
 
@@ -53,7 +54,9 @@ struct RepTiming {
 template <typename Body>
 std::vector<RepTiming> run_repetitions(int threads, int total_reps, int warmup_reps,
                                       std::function<void()>* gate_warmup,
-                                      std::function<void()>* gate_measured, Body&& body) {
+                                      std::function<void()>* gate_measured, Body&& body,
+                                      const std::vector<int>* pin_cpus = nullptr,
+                                      std::vector<int>* observed_cpus = nullptr) {
   const int workers = std::max(1, threads);
   std::vector<RepTiming> timings(static_cast<std::size_t>(std::max(0, total_reps)));
   for (auto& timing : timings) {
@@ -71,6 +74,14 @@ std::vector<RepTiming> run_repetitions(int threads, int total_reps, int warmup_r
 
   for (int tid = 0; tid < workers; ++tid) {
     pool.emplace_back([&, tid] {
+      // Pin before the first barrier, so warm-up, allocation/first touch and every
+      // measured pass run on the assigned CPU.
+      if (pin_cpus != nullptr && tid < static_cast<int>(pin_cpus->size())) {
+        pin_current_thread((*pin_cpus)[static_cast<std::size_t>(tid)]);
+        if (observed_cpus != nullptr && static_cast<std::size_t>(tid) < observed_cpus->size()) {
+          (*observed_cpus)[static_cast<std::size_t>(tid)] = current_cpu();
+        }
+      }
       bool failed = false;
       for (int rep = 0; rep < total_reps; ++rep) {
         sync.arrive_and_wait();

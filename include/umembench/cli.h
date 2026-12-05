@@ -32,6 +32,13 @@ struct CliOptions {
   kv::Spec kv_spec;
   std::string kv_out_dir = "results";
   bool kv_force = false;
+
+  // KV sweeps (M4.4)
+  bool kv_sweep = false;
+  std::vector<std::uint64_t> kv_sweep_tokens;
+  std::vector<double> kv_sweep_selectivity;
+  double kv_selectivity = 0.0;
+  bool kv_selectivity_given = false;
 };
 
 /// Parses arguments (without argv[0]): subcommands `cpu`, `gpu`, `run` and the

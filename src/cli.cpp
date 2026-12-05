@@ -54,6 +54,36 @@ std::vector<std::uint64_t> parse_size_list(const std::string& text) {
 
 bool is_subcommand(const std::string& s) { return s == "cpu" || s == "gpu" || s == "run"; }
 
+/// Comma/space separated list of fractions, each in (0, 1].
+std::vector<double> parse_float_list(const std::string& text, const std::string& flag) {
+  std::vector<double> values;
+  std::string token;
+  for (std::size_t i = 0; i <= text.size(); ++i) {
+    const char c = (i < text.size()) ? text[i] : ',';
+    if (c == ',' || c == ' ' || c == ';') {
+      if (!token.empty()) {
+        std::size_t used = 0;
+        double v = 0.0;
+        try {
+          v = std::stod(token, &used);
+        } catch (const std::exception&) {
+          throw Error(ErrorCode::Usage, flag + " expects numbers, got '" + token + "'");
+        }
+        if (used != token.size() || !(v > 0.0) || v > 1.0) {
+          throw Error(ErrorCode::Usage,
+                      flag + " values must be fractions in (0, 1], got '" + token + "'");
+        }
+        values.push_back(v);
+        token.clear();
+      }
+      continue;
+    }
+    token.push_back(c);
+  }
+  if (values.empty()) throw Error(ErrorCode::Usage, flag + " needs at least one value");
+  return values;
+}
+
 }  // namespace
 
 std::string usage_text() {
@@ -109,6 +139,7 @@ Contention mode (cpu + integrated GPU running at the same time):
   --sets <n>              repeat the whole condition set (run-to-run variability)
   --cooldown-ms <n>       rest between conditions (recorded; not a thermal proxy)
   --order-seed <n>        seed for the randomised execution order
+  --pin <none|physical|compact>  worker affinity for the CPU stream (default none)
   --no-randomize-order    run conditions in a fixed order
   --no-gpu                CPU-only baseline only (recorded as such)
   --scenario <label>      label used in experiment ids and reports
@@ -126,6 +157,8 @@ KV mode (synthetic KV-cache operations; see docs/kv_workload_model.md):
   --dtype <fp32|fp16>     storage format         --block-tokens <n>
   --selected-blocks <k>   explicit selection     --selection-ratio <0..1>
   --access <seq|strided|random>                  --stride-blocks <n>
+  --fp16-conv <auto|f16c|scalar>  FP16 decode path (default auto; recorded in metadata)
+  --pin <none|physical|compact>  worker affinity (default none; recorded in metadata)
   --threads <n> --warmup <n> --repetitions <n> --seed <n> --max-size <size>
   --out <dir> --force --no-validate --dry-run --print-profile
 
@@ -206,6 +239,7 @@ CliOptions parse_contention_cli(const std::vector<std::string>& args, std::size_
       {"--scenario", {"scenario"}},
       {"--name", {"scenario"}},
       {"--out", {"out"}},
+      {"--pin", {"pin"}},
   };
 
   for (; i < args.size(); ++i) {
@@ -273,8 +307,21 @@ namespace {
 CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
   CliOptions options;
   options.kv_mode = true;
-  std::string profile;
   bool print_profile = false;
+
+  // The profile must be loaded *before* the flags are applied, so that a flag always
+  // wins over the file. (The first version loaded it afterwards and tried to re-apply
+  // "anything that differs from the default", which silently ignored flags whose value
+  // happened to equal the default - e.g. --fp16-conv scalar was lost.)
+  {
+    const std::size_t start = i;
+    for (std::size_t k = start; k + 1 < args.size(); ++k) {
+      if (args[k] == "--profile" || args[k] == "-c" || args[k] == "--config") {
+        options.kv_spec = kv::load_profile_json(args[k + 1]);
+        break;
+      }
+    }
+  }
 
   auto next_value = [&](const std::string& flag) -> std::string {
     if (i + 1 >= args.size()) throw Error(ErrorCode::Usage, flag + " requires a value");
@@ -310,7 +357,7 @@ CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
     } else if (arg == "--force") {
       options.kv_force = true;
     } else if (arg == "--profile" || arg == "-c" || arg == "--config") {
-      profile = next_value(arg);
+      (void)next_value(arg);  // already loaded in the pre-scan above
     } else if (arg == "--out") {
       options.kv_out_dir = next_value(arg);
     } else if (arg == "--op") {
@@ -330,6 +377,18 @@ CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
       const std::string value = next_value(arg);
       if (!kv::parse_dtype(value, options.kv_spec.geometry.dtype)) {
         throw Error(ErrorCode::Usage, "--dtype expects fp32|fp16, got '" + value + "'");
+      }
+    } else if (arg == "--pin") {
+      const std::string value = next_value(arg);
+      if (!parse_pin_policy(value, options.kv_spec.pin)) {
+        throw Error(ErrorCode::Usage,
+                    "--pin expects none|physical|compact, got '" + value + "'");
+      }
+    } else if (arg == "--fp16-conv") {
+      const std::string value = next_value(arg);
+      if (!kv::parse_fp16_conv(value, options.kv_spec.fp16_conv)) {
+        throw Error(ErrorCode::Usage,
+                    "--fp16-conv expects auto|f16c|scalar, got '" + value + "'");
       }
     } else if (arg == "--tokens") {
       options.kv_spec.geometry.tokens =
@@ -368,6 +427,20 @@ CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
       options.kv_spec.max_size_bytes = parse_size(next_value(arg), "--max-size");
     } else if (arg == "--name") {
       options.kv_spec.label = next_value(arg);
+    } else if (arg == "--selectivity") {
+      const std::string value = next_value(arg);
+      try {
+        options.kv_selectivity = std::stod(value);
+      } catch (const std::exception&) {
+        throw Error(ErrorCode::Usage, "--selectivity expects a fraction in (0, 1]");
+      }
+      options.kv_selectivity_given = true;
+    } else if (arg == "--sweep-tokens") {
+      options.kv_sweep_tokens = parse_size_list(next_value(arg));
+      options.kv_sweep = true;
+    } else if (arg == "--sweep-selectivity") {
+      options.kv_sweep_selectivity = parse_float_list(next_value(arg), arg);
+      options.kv_sweep = true;
     } else {
       throw Error(ErrorCode::Usage, "unexpected kv argument '" + arg + "' (see 'uma-bench --help')");
     }
@@ -377,43 +450,9 @@ CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
       options.want_print_hardware) {
     return options;
   }
-  // A profile provides the baseline; explicit flags applied afterwards win, because
-  // they were parsed into kv_spec already. Re-loading the profile would clobber them,
-  // so the profile is loaded first and the difference re-applied.
-  if (!profile.empty()) {
-    const kv::Spec from_flags = options.kv_spec;
-    options.kv_spec = kv::load_profile_json(profile);
-    // Re-apply anything the user set explicitly on the command line.
-    if (from_flags.op != kv::Op::FullBlockScan) options.kv_spec.op = from_flags.op;
-    if (from_flags.access != kv::Access::Sequential) options.kv_spec.access = from_flags.access;
-    if (from_flags.geometry.tokens != 4096) options.kv_spec.geometry.tokens = from_flags.geometry.tokens;
-    if (from_flags.geometry.layers != 32) options.kv_spec.geometry.layers = from_flags.geometry.layers;
-    if (from_flags.geometry.kv_heads != 8) {
-      options.kv_spec.geometry.kv_heads = from_flags.geometry.kv_heads;
-    }
-    if (from_flags.geometry.head_dim != 128) {
-      options.kv_spec.geometry.head_dim = from_flags.geometry.head_dim;
-    }
-    if (from_flags.geometry.block_tokens != 16) {
-      options.kv_spec.geometry.block_tokens = from_flags.geometry.block_tokens;
-    }
-    if (from_flags.geometry.dtype != kv::DType::Fp16) {
-      options.kv_spec.geometry.dtype = from_flags.geometry.dtype;
-    }
-    if (from_flags.selected_blocks != 0) options.kv_spec.selected_blocks = from_flags.selected_blocks;
-    if (from_flags.selection_ratio != 0.05) {
-      options.kv_spec.selection_ratio = from_flags.selection_ratio;
-    }
-    if (from_flags.stride_blocks != 1) options.kv_spec.stride_blocks = from_flags.stride_blocks;
-    if (from_flags.threads != 0) options.kv_spec.threads = from_flags.threads;
-    if (from_flags.warmup != 3) options.kv_spec.warmup = from_flags.warmup;
-    if (from_flags.repetitions != 10) options.kv_spec.repetitions = from_flags.repetitions;
-    if (from_flags.seed != 12345) options.kv_spec.seed = from_flags.seed;
-    if (from_flags.max_size_bytes != kDefaultMaxSizeBytes) {
-      options.kv_spec.max_size_bytes = from_flags.max_size_bytes;
-    }
-    if (!from_flags.validate) options.kv_spec.validate = false;
-    if (!from_flags.label.empty()) options.kv_spec.label = from_flags.label;
+  if (options.kv_selectivity_given && options.kv_spec.selected_blocks != 0) {
+    throw Error(ErrorCode::Usage,
+                "--selectivity and --selected-blocks are mutually exclusive; use one of them");
   }
   kv::validate(options.kv_spec, "kv");
 
@@ -549,11 +588,33 @@ int dispatch_cli(const CliOptions& options) {
     return 0;
   }
   if (options.kv_mode) {
+    // --selectivity is the single-run form of --sweep-selectivity; both resolve to
+    // k = max(1, round(selectivity * blocks)) inside the spec.
+    kv::Spec spec = options.kv_spec;
+    if (options.kv_selectivity_given) spec.selectivity = options.kv_selectivity;
     if (options.dry_run) {
-      std::printf("%s", kv::describe_spec(options.kv_spec).c_str());
+      if (options.kv_sweep) {
+        std::printf("sweep tokens      : ");
+        for (const auto tokens : options.kv_sweep_tokens) {
+          std::printf("%llu ", static_cast<unsigned long long>(tokens));
+        }
+        std::printf("\nsweep selectivity : ");
+        for (const double sel : options.kv_sweep_selectivity) std::printf("%.4g ", sel);
+        std::printf("\n");
+      }
+      std::printf("%s", kv::describe_spec(spec).c_str());
       return 0;
     }
-    return kv::run_kv_experiment(options.kv_spec, options.kv_out_dir, options.kv_force);
+    if (options.kv_sweep) {
+      kv::KvSweepPlan plan;
+      plan.base = spec;
+      plan.tokens = options.kv_sweep_tokens;
+      plan.selectivities = options.kv_sweep_selectivity;
+      plan.out_dir = options.kv_out_dir;
+      plan.force = options.kv_force;
+      return kv::run_kv_sweep(plan);
+    }
+    return kv::run_kv_experiment(spec, options.kv_out_dir, options.kv_force);
   }
   if (options.contention_mode) {
     if (options.dry_run) {

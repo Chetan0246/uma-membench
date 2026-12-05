@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <barrier>
 #include <cstdio>
@@ -23,6 +24,7 @@
 
 #include "../internal_util.h"
 #include "../parallel_reps.h"
+#include "umembench/affinity.h"
 #include "umembench/backend.h"
 #include "umembench/config.h"
 #include "umembench/error.h"
@@ -31,6 +33,7 @@
 #include "umembench/serialize.h"
 #include "umembench/thermal.h"
 #include "umembench/timing.h"
+#include "umembench/stats.h"
 #include "umembench/types.h"
 #include "umembench/workload.h"
 
@@ -143,7 +146,10 @@ std::vector<Measurement> measured_metrics(const Spec& spec, const Traffic& traff
 
 }  // namespace
 
-int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
+int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSummary* summary) {
+  // Resolve the decode strategy once, so the reference and the measured kernels are
+  // guaranteed to use the same one.
+  spec.fp16_conv = resolve_fp16_conv(spec.fp16_conv);
   validate(spec);
   const Geometry& g = spec.geometry;
 
@@ -165,11 +171,20 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
 
   const int allowed = internal::stoi_or(hw.allowed_cpus, hw.cpu.logical_cpus);
   const int workers = is_serial_op(spec.op) ? 1 : std::max(1, spec.effective_threads(allowed));
+  const PinPlan pin_plan = plan_pinning(spec.pin, workers);
+  std::vector<int> observed_cpus(static_cast<std::size_t>(workers), -1);
 
   // ---- experiment identity ----------------------------------------------
   std::ostringstream id;
   id << "kv-" << cli_name(spec.op) << '-' << to_string(g.dtype) << '-' << g.tokens << "tok-"
      << g.block_tokens << "bt-" << g.layers << "L" << g.kv_heads << "H" << g.head_dim << "D";
+  if (g.dtype == DType::Fp16) id << '-' << to_string(spec.fp16_conv);
+  if (spec.selectivity > 0.0) {
+    char sel[32];
+    std::snprintf(sel, sizeof(sel), "-sel%.4g", spec.selectivity);
+    id << sel;
+  }
+  if (spec.pin != PinPolicy::None) id << "-pin" << to_string(spec.pin);
   if (!spec.label.empty()) {
     id << '-' << internal::sanitize(spec.label);
   }
@@ -310,6 +325,12 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
   outcome.kv.op = std::string(to_string(spec.op));
   outcome.kv.dtype = std::string(to_string(g.dtype));
   outcome.kv.access = std::string(to_string(spec.access));
+  outcome.kv.fp16_conv = std::string(to_string(spec.fp16_conv));
+  outcome.has_cpu_pin = true;
+  outcome.cpu_pin.policy = std::string(to_string(spec.pin));
+  outcome.cpu_pin.source = pin_plan.source;
+  outcome.cpu_pin.requested = pin_plan.cpus;
+  outcome.cpu_pin.observed.assign(static_cast<std::size_t>(workers), -1);
   outcome.kv.tokens = g.tokens;
   outcome.kv.layers = g.layers;
   outcome.kv.kv_heads = g.kv_heads;
@@ -345,6 +366,9 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
       std::string("storage: ") + std::string(to_string(g.dtype)) +
       (g.dtype == DType::Fp16 ? " (IEEE binary16 storage, FP32 arithmetic via software conversion)"
                               : " (native float32)"));
+  outcome.notes.emplace_back(std::string("fp16 decode mode: ") + std::string(to_string(spec.fp16_conv)) +
+                             (fp16_f16c_available() ? " (F16C/AVX2 compiled in)"
+                                                    : " (no F16C/AVX2 in this build)"));
   outcome.notes.emplace_back("blocks_per_layer = ceil(tokens / block_tokens); the last block of a "
                              "layer is partially filled and its padding is allocated but unused");
   if (needs_selection) {
@@ -384,6 +408,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
                                   : items;
     // The shared harness guarantees that a throwing worker still participates in every
     // barrier; without that, a failed slice would hang the whole experiment.
+    const std::vector<int>* pin_cpus = pin_plan.cpus.empty() ? nullptr : &pin_plan.cpus;
     const auto timings = parallel::run_repetitions(
         workers, total_reps, spec.warmup, nullptr, nullptr,
         [&](int w, int rep) -> std::uint64_t {
@@ -392,7 +417,8 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
           slices[static_cast<std::size_t>(rep)][static_cast<std::size_t>(w)] =
               run_op_slice(spec, ws, begin, finish, false);
           return 0;
-        });
+        },
+        pin_cpus, &observed_cpus);
     for (int rep = 0; rep < total_reps; ++rep) {
       windows[static_cast<std::size_t>(rep)] = timings[static_cast<std::size_t>(rep)].window_seconds;
     }
@@ -460,6 +486,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
                                   "count"}};
   outcome.records.push_back(finalize);
 
+  outcome.cpu_pin.observed = observed_cpus;
   const ThermalSample thermal = sample_thermal();
   outcome.notes.push_back("thermal at end: " +
                           (thermal.has_cpu_temp
@@ -477,6 +504,45 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
                     mismatch + "(artefacts in " + dir.string() + ")");
   }
 
+  if (summary != nullptr) {
+    std::vector<double> useful_values;
+    std::vector<double> total_values;
+    std::vector<double> ms_values;
+    for (const auto& row : outcome.records) {
+      if (row.phase != Phase::Measured) continue;
+      for (const auto& m : row.metrics) {
+        if (m.metric == "effective_bandwidth_gbps") useful_values.push_back(m.value);
+        if (m.metric == "total_traffic_gbps") total_values.push_back(m.value);
+        if (m.metric == "elapsed_ms") ms_values.push_back(m.value);
+      }
+    }
+    const Summary useful = summarize(useful_values);
+    const Summary total = summarize(total_values);
+    const Summary ms = summarize(ms_values);
+    std::vector<double> sorted_ms = ms_values;
+    std::sort(sorted_ms.begin(), sorted_ms.end());
+    summary->experiment_id = experiment_id;
+    summary->op = std::string(kv::to_string(spec.op));
+    summary->backend = "cpu";
+    summary->pin = std::string(to_string(spec.pin));
+    summary->fp16_conv = std::string(to_string(spec.fp16_conv));
+    summary->tokens = g.tokens;
+    summary->pool_bytes = g.pool_bytes();
+    summary->k_blocks = spec.selected();
+    summary->selectivity = spec.selectivity > 0.0
+                               ? spec.selectivity
+                               : static_cast<double>(spec.selected()) /
+                                     static_cast<double>(std::max<std::uint64_t>(1, g.blocks()));
+    summary->threads = workers;
+    summary->median_ms = ms.median;
+    summary->iqr_ms = sorted_ms.empty() ? 0.0
+                                        : percentile_sorted(sorted_ms, 0.75) -
+                                              percentile_sorted(sorted_ms, 0.25);
+    summary->cv = ms.cv;
+    summary->useful_gbps = useful.median;
+    summary->total_gbps = total.median;
+  }
+
   // Console summary.
   std::map<std::string, Summary> stats;
   std::map<std::string, std::string> units;
@@ -489,6 +555,9 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force) {
     }
   }
   std::printf("experiment : %s\n", experiment_id.c_str());
+  std::printf("fp16 mode  : %s   pin: %s (%zu cpus)\n",
+              std::string(to_string(spec.fp16_conv)).c_str(),
+              std::string(to_string(spec.pin)).c_str(), pin_plan.cpus.size());
   std::printf("operation  : %s (%s), %s, %s access\n", std::string(to_string(spec.op)).c_str(),
               std::string(cli_name(spec.op)).c_str(), std::string(to_string(g.dtype)).c_str(),
               std::string(to_string(spec.access)).c_str());
