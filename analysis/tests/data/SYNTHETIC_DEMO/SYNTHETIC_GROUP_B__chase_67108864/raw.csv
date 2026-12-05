@@ -1,0 +1,7 @@
+experiment_id,timestamp_utc,phase,run_index,thread_id,backend,workload,pattern,working_set_bytes,stride_bytes,threads,metric,value,unit
+SYNTHETIC_GROUP_B__chase_67108864,2000-01-01T00:00:00.000000Z,measured,0,-1,cpu,pointer_chase,random,67108864,64,1,latency_ns_per_access,90,ns
+SYNTHETIC_GROUP_B__chase_67108864,2000-01-01T00:00:00.000000Z,measured,1,-1,cpu,pointer_chase,random,67108864,64,1,latency_ns_per_access,91.784996658814435,ns
+SYNTHETIC_GROUP_B__chase_67108864,2000-01-01T00:00:00.000000Z,measured,2,-1,cpu,pointer_chase,random,67108864,64,1,latency_ns_per_access,89.540026016351703,ns
+SYNTHETIC_GROUP_B__chase_67108864,2000-01-01T00:00:00.000000Z,measured,3,-1,cpu,pointer_chase,random,67108864,64,1,latency_ns_per_access,88.333533571810079,ns
+SYNTHETIC_GROUP_B__chase_67108864,2000-01-01T00:00:00.000000Z,prepare,0,-1,cpu,pointer_chase,random,67108864,64,1,alloc_ms,1,ms
+SYNTHETIC_GROUP_B__chase_67108864,2000-01-01T00:00:00.000000Z,finalize,0,-1,cpu,pointer_chase,random,67108864,64,1,verify_ok,1,bool

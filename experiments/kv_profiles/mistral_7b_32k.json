@@ -1,0 +1,27 @@
+{
+  "name": "mistral-7b-32k",
+  "geometry": {
+    "tokens": 32768,
+    "layers": 32,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "dtype": "fp16",
+    "block_tokens": 16
+  },
+  "workload": {
+    "op": "gather",
+    "access": "random",
+    "stride_blocks": 1,
+    "selection_ratio": 0.02,
+    "selected_blocks": 0
+  },
+  "run": {
+    "threads": 8,
+    "warmup": 3,
+    "repetitions": 10,
+    "seed": 12345,
+    "max_size": "4GiB",
+    "validate": true
+  },
+  "notes": "Long-context geometry (32k tokens) with a sparse 2% selection, i.e. the paged-attention case where gathering beats scanning. Geometry only. max_size is raised to 4GiB because the pool alone is 2GiB (32 layers x 2048 blocks x 32KiB)."
+}

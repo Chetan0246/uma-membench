@@ -1,0 +1,5 @@
+experiment_id,timestamp_utc,phase,run_index,thread_id,backend,workload,pattern,working_set_bytes,stride_bytes,threads,metric,value,unit
+SYNTHETIC_GROUP_A__kv_topk_selection,2000-01-01T00:00:00.000000Z,measured,0,-1,cpu,kv_topk_selection,sequential,268435456,32768,8,latency_us_per_selection,900,us
+SYNTHETIC_GROUP_A__kv_topk_selection,2000-01-01T00:00:00.000000Z,measured,1,-1,cpu,kv_topk_selection,sequential,268435456,32768,8,latency_us_per_selection,900,us
+SYNTHETIC_GROUP_A__kv_topk_selection,2000-01-01T00:00:00.000000Z,measured,2,-1,cpu,kv_topk_selection,sequential,268435456,32768,8,latency_us_per_selection,900,us
+SYNTHETIC_GROUP_A__kv_topk_selection,2000-01-01T00:00:00.000000Z,measured,3,-1,cpu,kv_topk_selection,sequential,268435456,32768,8,latency_us_per_selection,900,us

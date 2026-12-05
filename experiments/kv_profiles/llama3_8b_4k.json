@@ -1,0 +1,16 @@
+{
+  "name": "llama3-8b-4k",
+  "geometry": {
+    "tokens": 4096, "layers": 32, "kv_heads": 8, "head_dim": 128,
+    "dtype": "fp16", "block_tokens": 16
+  },
+  "workload": {
+    "op": "scan", "access": "sequential",
+    "stride_blocks": 1, "selection_ratio": 0.05, "selected_blocks": 0
+  },
+  "run": {
+    "threads": 8, "warmup": 3, "repetitions": 10, "seed": 12345,
+    "max_size": "2GiB", "validate": true
+  },
+  "notes": "Geometry follows a Llama-3-8B-shaped GQA cache (32 layers, 8 KV heads, head_dim 128, 4k context, fp16). Scales/values are synthetic; no claim that this reproduces the model's measured KV behaviour."
+}

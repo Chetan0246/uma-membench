@@ -1,0 +1,7 @@
+experiment_id,timestamp_utc,phase,run_index,thread_id,backend,workload,pattern,working_set_bytes,stride_bytes,threads,metric,value,unit
+SYNTHETIC_GROUP_B__pattern_strided_read,2000-01-01T00:00:00.000000Z,measured,0,-1,cpu,strided_read,stride,67108864,64,4,effective_bandwidth_gbps,4.7999999999999998,GB/s
+SYNTHETIC_GROUP_B__pattern_strided_read,2000-01-01T00:00:00.000000Z,measured,1,-1,cpu,strided_read,stride,67108864,64,4,effective_bandwidth_gbps,4.8951998218034367,GB/s
+SYNTHETIC_GROUP_B__pattern_strided_read,2000-01-01T00:00:00.000000Z,measured,2,-1,cpu,strided_read,stride,67108864,64,4,effective_bandwidth_gbps,4.7754680542054242,GB/s
+SYNTHETIC_GROUP_B__pattern_strided_read,2000-01-01T00:00:00.000000Z,measured,3,-1,cpu,strided_read,stride,67108864,64,4,effective_bandwidth_gbps,4.7111217904965379,GB/s
+SYNTHETIC_GROUP_B__pattern_strided_read,2000-01-01T00:00:00.000000Z,prepare,0,-1,cpu,strided_read,stride,67108864,64,4,alloc_ms,1,ms
+SYNTHETIC_GROUP_B__pattern_strided_read,2000-01-01T00:00:00.000000Z,finalize,0,-1,cpu,strided_read,stride,67108864,64,4,verify_ok,1,bool

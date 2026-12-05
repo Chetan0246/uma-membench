@@ -1,0 +1,24 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+compile_commands.json
+
+# Results are data, not source. Keep the directory, ignore its contents.
+results/
+!results/.gitkeep
+
+# Generated analysis output (regenerate with analysis/analyze.py)
+reports/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Agent planning artefacts (local only, never committed)
+plan.md
+findings.md
+progress.md
+task_plan.md

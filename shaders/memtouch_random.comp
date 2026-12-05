@@ -1,0 +1,35 @@
+#version 450
+// UMA-Membench GPU random-access probe kernel.
+//
+// Identical fold to memtouch.comp (one 32-bit word per node, XOR-accumulated), but
+// the node order comes from an index buffer holding a seeded permutation. Because
+// the permutation visits every node exactly once, the host-side XOR reference is the
+// same value as for the sequential kernel — which is the point: the *access order*
+// changes, the counted bytes do not.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 1) buffer Sink { uint sink_acc[]; };
+layout(std430, binding = 2) readonly buffer Order { uint order[]; };
+
+layout(push_constant) uniform Params {
+  uint node_count;      // number of strided nodes to visit
+  uint stride_words;    // distance between two nodes, in 32-bit words
+  uint items_per_item;  // contiguous run of nodes handled by one invocation
+} params;
+
+void main() {
+  const uint start = gl_GlobalInvocationID.x * params.items_per_item;
+  uint acc = 0u;
+  for (uint j = 0u; j < params.items_per_item; ++j) {
+    const uint i = start + j;
+    if (i < params.node_count) {
+      // order[i] is the node visited at position i: random order, same coverage.
+      acc ^= src[order[i] * params.stride_words];
+    }
+  }
+  if (acc != 0u) {
+    atomicXor(sink_acc[0], acc);
+  }
+}

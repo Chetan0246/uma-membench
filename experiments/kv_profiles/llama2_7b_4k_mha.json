@@ -1,0 +1,16 @@
+{
+  "name": "llama2-7b-4k-mha",
+  "geometry": {
+    "tokens": 4096, "layers": 32, "kv_heads": 32, "head_dim": 128,
+    "dtype": "fp16", "block_tokens": 16
+  },
+  "workload": {
+    "op": "compact", "access": "strided",
+    "stride_blocks": 2, "selection_ratio": 0.1, "selected_blocks": 0
+  },
+  "run": {
+    "threads": 8, "warmup": 3, "repetitions": 10, "seed": 12345,
+    "max_size": "2GiB", "validate": true
+  },
+  "notes": "Multi-head (non-GQA) geometry: 32 KV heads x 128 dim. Four times the KV bytes of the GQA profile at the same token count. Geometry only."
+}

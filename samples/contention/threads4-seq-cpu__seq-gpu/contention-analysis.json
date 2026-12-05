@@ -1,0 +1,119 @@
+{
+  "across_sets": {
+    "cpu_slowdown": {
+      "cv": 0.01445893104923176,
+      "max": 2.0669647393973776,
+      "mean": 2.046045948851793,
+      "median": 2.046045948851793,
+      "min": 2.025127158306208,
+      "n": 2,
+      "outliers": 0,
+      "p05": 2.0272190373607666,
+      "p95": 2.064872860342819,
+      "p99": 2.066546363586466,
+      "stdev": 0.029583637298008048
+    },
+    "cpu_unexplained_slowdown": {
+      "cv": 0.048163449934324865,
+      "max": 1.2449724683027172,
+      "mean": 1.2039692463961453,
+      "median": 1.2039692463961453,
+      "min": 1.1629660244895734,
+      "n": 2,
+      "outliers": 0,
+      "p05": 1.1670663466802305,
+      "p95": 1.2408721461120602,
+      "p99": 1.244152403864586,
+      "stdev": 0.057987312521267584
+    },
+    "gpu_slowdown": {
+      "cv": 0.06414083948838437,
+      "max": 1.006182356431462,
+      "mean": 0.9625274784545357,
+      "median": 0.9625274784545357,
+      "min": 0.9188726004776094,
+      "n": 2,
+      "outliers": 0,
+      "p05": 0.9232380882753021,
+      "p95": 1.0018168686337694,
+      "p99": 1.0053092588719235,
+      "stdev": 0.061737320498711716
+    },
+    "interference_ratio": {
+      "cv": 0.02196946648083881,
+      "max": 0.5440512438214101,
+      "mean": 0.5357288257696308,
+      "median": 0.5357288257696308,
+      "min": 0.5274064077178514,
+      "n": 2,
+      "outliers": 0,
+      "p05": 0.5282386495230293,
+      "p95": 0.5432190020162322,
+      "p99": 0.5438847954603746,
+      "stdev": 0.011769676480565037
+    }
+  },
+  "causal_status": "association only: no PMU counters were available to attribute a resource, so no causal claim is made",
+  "outliers": {
+    "excluded": false,
+    "raw_data_modified": false,
+    "rule": "none"
+  },
+  "per_set": [
+    {
+      "combined_effective": 14.768934877261549,
+      "cpu_baseline": 24.851435462194654,
+      "cpu_clock_ratio": 0.6147626153727538,
+      "cpu_concurrent": 12.271543226441196,
+      "cpu_slowdown": 2.025127158306208,
+      "cpu_slowdown_ci": [
+        1.9708113103747655,
+        2.2550368748972773
+      ],
+      "cpu_unexplained_slowdown": 1.2449724683027172,
+      "gpu_baseline": 2.2947847606003675,
+      "gpu_concurrent": 2.4973916508203526,
+      "gpu_slowdown": 0.9188726004776094,
+      "gpu_slowdown_ci": [
+        0.7946115791751664,
+        1.5536634311302744
+      ],
+      "interference_ci": [
+        0.4868120885284561,
+        0.549837918819896
+      ],
+      "interference_ratio": 0.5440512438214101,
+      "latency_stream": false,
+      "set_index": 0
+    },
+    {
+      "combined_effective": 14.431331657562307,
+      "cpu_baseline": 25.023545670136055,
+      "cpu_clock_ratio": 0.5626443462352606,
+      "cpu_concurrent": 12.106421165864521,
+      "cpu_slowdown": 2.0669647393973776,
+      "cpu_slowdown_ci": [
+        1.9822569891956519,
+        2.219266357712264
+      ],
+      "cpu_unexplained_slowdown": 1.1629660244895734,
+      "gpu_baseline": 2.339283917028706,
+      "gpu_concurrent": 2.3249104916977847,
+      "gpu_slowdown": 1.006182356431462,
+      "gpu_slowdown_ci": [
+        0.9336337769254914,
+        1.295497514821812
+      ],
+      "interference_ci": [
+        0.49060614275837905,
+        0.5487704097458579
+      ],
+      "interference_ratio": 0.5274064077178514,
+      "latency_stream": false,
+      "set_index": 1
+    }
+  ],
+  "scenario": "threads4-seq-cpu__seq-gpu",
+  "schema": "uma-membench/contention-analysis/1.0",
+  "source": "samples/contention/threads4-seq-cpu__seq-gpu/contention.json"
+}

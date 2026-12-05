@@ -1,0 +1,16 @@
+{
+  "name": "kv-tiny-test",
+  "geometry": {
+    "tokens": 512, "layers": 2, "kv_heads": 2, "head_dim": 64,
+    "dtype": "fp16", "block_tokens": 16
+  },
+  "workload": {
+    "op": "scan", "access": "sequential",
+    "stride_blocks": 1, "selection_ratio": 0.125, "selected_blocks": 0
+  },
+  "run": {
+    "threads": 2, "warmup": 1, "repetitions": 5, "seed": 12345,
+    "max_size": "256MiB", "validate": true
+  },
+  "notes": "Tiny geometry for tests and quick checks. Geometry only: not a validated model trace."
+}

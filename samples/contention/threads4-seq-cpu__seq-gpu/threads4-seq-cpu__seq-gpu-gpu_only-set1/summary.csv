@@ -1,0 +1,5 @@
+experiment_id,backend,workload,scope,thread_id,metric,unit,n,mean,median,stdev,min,max,p05,p95,p99,cv,outliers
+threads4-seq-cpu__seq-gpu-gpu_only-set1,vulkan,strided_read,aggregate,-1,elapsed_ms,ms,10,14.068778399999999,14.3441025,1.1535147064264264,11.89969,15.280286,12.07901275,15.216809899999999,15.267590780000001,0.081991106379671636,1
+threads4-seq-cpu__seq-gpu-gpu_only-set1,vulkan,strided_read,aggregate,-1,fold_xor,count,10,3212267402,3212267402,0,3212267402,3212267402,3212267402,3212267402,3212267402,0,0
+threads4-seq-cpu__seq-gpu-gpu_only-set1,vulkan,strided_read,aggregate,-1,useful_bytes,B,10,33554432,33554432,0,33554432,33554432,33554432,33554432,33554432,0,0
+threads4-seq-cpu__seq-gpu-gpu_only-set1,vulkan,strided_read,aggregate,-1,useful_word_bandwidth_gbps,GB/s,10,2.4007059813681582,2.3392839170287059,0.21295486123421159,2.1959295788050039,2.8197736243549203,2.20513672236194,2.7786578368873553,2.8115504668614073,0.088705098786336589,2

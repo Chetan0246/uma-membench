@@ -1,0 +1,3 @@
+scenario,set,cpu_metric_is_latency,cpu_baseline,cpu_concurrent,cpu_slowdown,gpu_baseline,gpu_concurrent,gpu_slowdown,combined_effective,interference_ratio,energy_baseline_joules,energy_concurrent_joules,cpu_freq_baseline_mhz,cpu_freq_concurrent_mhz,cpu_clock_ratio,cpu_clock_expected_slowdown,cpu_unexplained_slowdown,clock_samples
+random-cpu__seq-gpu,0,0,3.01084,1.37962,2.18236,2.36345,0.839127,2.81656,2.21875,0.412845,13.7483,11.8114,2337.32,2635.58,1.1276,0.886837,2.46084,172
+random-cpu__seq-gpu,1,0,2.98365,1.36927,2.179,2.3151,0.834656,2.77372,2.20393,0.415934,13.9747,17.9481,2410.05,2619.48,1.0869,0.920048,2.36836,170

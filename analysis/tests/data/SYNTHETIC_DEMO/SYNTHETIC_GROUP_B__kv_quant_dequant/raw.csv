@@ -1,0 +1,13 @@
+experiment_id,timestamp_utc,phase,run_index,thread_id,backend,workload,pattern,working_set_bytes,stride_bytes,threads,metric,value,unit
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,0,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,effective_bandwidth_gbps,20,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,0,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,total_traffic_gbps,25,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,0,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,max_abs_error,0.0030000000000000001,unit
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,1,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,effective_bandwidth_gbps,20,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,1,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,total_traffic_gbps,25,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,1,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,max_abs_error,0.0030000000000000001,unit
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,2,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,effective_bandwidth_gbps,20,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,2,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,total_traffic_gbps,25,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,2,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,max_abs_error,0.0030000000000000001,unit
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,3,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,effective_bandwidth_gbps,20,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,3,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,total_traffic_gbps,25,GB/s
+SYNTHETIC_GROUP_B__kv_quant_dequant,2000-01-01T00:00:00.000000Z,measured,3,-1,cpu,kv_quant_dequant,sequential,268435456,32768,8,max_abs_error,0.0030000000000000001,unit

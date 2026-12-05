@@ -1,0 +1,33 @@
+#version 450
+// UMA-MemBench GPU memory probe kernel.
+//
+// Reads a strided slice of a storage buffer and folds it into one word, so the
+// loads cannot be optimized away. The fold is a pure XOR over the words at
+// byte offsets {i * stride_bytes}, which lets the host recompute the identical
+// value with umb::xor_fold() and verify the GPU actually touched the data.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 1) buffer Sink { uint sink_acc[]; };
+
+layout(push_constant) uniform Params {
+  uint node_count;      // number of strided words to visit
+  uint stride_words;    // distance between two visited words, in 32-bit words
+  uint items_per_item;  // contiguous run of nodes handled by one invocation
+} params;
+
+void main() {
+  const uint start = gl_GlobalInvocationID.x * params.items_per_item;
+  uint acc = 0u;
+  for (uint j = 0u; j < params.items_per_item; ++j) {
+    const uint i = start + j;
+    if (i < params.node_count) {
+      acc ^= src[i * params.stride_words];
+    }
+  }
+  // Guarding the atomic keeps the loop live without serialising all work-items.
+  if (acc != 0u) {
+    atomicXor(sink_acc[0], acc);
+  }
+}

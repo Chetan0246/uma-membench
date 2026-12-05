@@ -1,0 +1,139 @@
+{
+  "schema": {
+    "name": "uma-membench/contention",
+    "version": "1.0",
+    "generator": "uma-bench"
+  },
+  "scenario": {
+    "label": "threads4-seq-cpu__seq-gpu-256MiB",
+    "sets": 1,
+    "cooldown_ms": 800,
+    "randomized_order": true,
+    "order_seed": 41,
+    "order": [
+      [
+        "cpu_only",
+        "gpu_only",
+        "concurrent"
+      ]
+    ]
+  },
+  "streams": {
+    "cpu": {
+      "workload": "sequential-read",
+      "threads": 4,
+      "working_set_bytes": 67108864,
+      "stride_bytes": 8,
+      "seed": 12345,
+      "warmup": 3,
+      "repetitions": 10,
+      "accumulators": 4
+    },
+    "gpu": {
+      "workload": "strided-read",
+      "working_set_bytes": 268435456,
+      "stride_bytes": 8,
+      "seed": 12345,
+      "warmup": 3,
+      "repetitions": 10
+    }
+  },
+  "gpu_probe": {
+    "device_found": true,
+    "device_name": "AMD Radeon 780M Graphics (RADV PHOENIX)",
+    "driver_name": "radv",
+    "driver_info": "Mesa 26.2.6",
+    "device_local_host_visible": true,
+    "reason": ""
+  },
+  "conditions": [
+    {
+      "set_index": 0,
+      "order_index": 0,
+      "mode": "cpu_only",
+      "experiment_id": "threads4-seq-cpu__seq-gpu-256MiB-cpu_only-set0",
+      "wall_seconds": 0.14858263499999999,
+      "run_energy_joules": 0.84453,
+      "warmup_wait_us": -1,
+      "measured_skew_us": -1,
+      "cpu_temp_before_c": 48.625,
+      "cpu_temp_after_c": 48.75,
+      "gpu_temp_before_c": 46,
+      "gpu_temp_after_c": 47,
+      "cpu_freq_before_mhz": 2421.203,
+      "cpu_freq_at_measured_start_mhz": 3268.643,
+      "gpu_sclk_at_measured_start_mhz": 800,
+      "cpu_temp_at_measured_start_c": 48.75
+    },
+    {
+      "set_index": 0,
+      "order_index": 1,
+      "mode": "gpu_only",
+      "experiment_id": "threads4-seq-cpu__seq-gpu-256MiB-gpu_only-set0",
+      "wall_seconds": 0.80958085999999996,
+      "run_energy_joules": 11.559385000000001,
+      "warmup_wait_us": -1,
+      "measured_skew_us": -1,
+      "cpu_temp_before_c": 48.5,
+      "cpu_temp_after_c": 49,
+      "gpu_temp_before_c": 46,
+      "gpu_temp_after_c": 50,
+      "cpu_freq_before_mhz": 3268.306,
+      "cpu_freq_at_measured_start_mhz": 1506.396,
+      "gpu_sclk_at_measured_start_mhz": 2700,
+      "cpu_temp_at_measured_start_c": 48.625
+    },
+    {
+      "set_index": 0,
+      "order_index": 2,
+      "mode": "concurrent",
+      "experiment_id": "threads4-seq-cpu__seq-gpu-256MiB-concurrent-set0",
+      "wall_seconds": 0.82813654400000003,
+      "run_energy_joules": 13.64677,
+      "warmup_wait_us": 183055.48199999999,
+      "measured_skew_us": 162653.84099999999,
+      "cpu_temp_before_c": 48.75,
+      "cpu_temp_after_c": 49.25,
+      "gpu_temp_before_c": 46,
+      "gpu_temp_after_c": 49,
+      "cpu_freq_before_mhz": 2433.6770000000001,
+      "cpu_freq_at_measured_start_mhz": 1100.3340000000001,
+      "gpu_sclk_at_measured_start_mhz": 2700,
+      "cpu_temp_at_measured_start_c": 48.875
+    }
+  ],
+  "ratios": [
+    {
+      "set": 0,
+      "cpu_metric_is_latency": false,
+      "defined": true,
+      "cpu_baseline": 24.130308023912043,
+      "cpu_concurrent": 11.734346943393888,
+      "cpu_slowdown": 2.0563826977603332,
+      "gpu_baseline": 3.7165578913634496,
+      "gpu_concurrent": 3.7029374477240684,
+      "gpu_slowdown": 1.0036782807788862,
+      "combined_effective": 15.437284391117956,
+      "interference_ratio": 0.55436344032704166,
+      "energy_baseline_joules": 12.403915000000001,
+      "energy_concurrent_joules": 13.64677,
+      "clock_accounting": {
+        "method": "first-order: expected slowdown = baseline_freq / concurrent_freq; unexplained = observed / expected. Not a model.",
+        "cpu_freq_baseline_mhz": 3100.8954615384614,
+        "cpu_freq_concurrent_mhz": 2101.0824010989008,
+        "cpu_clock_ratio": 0.67757279378147151,
+        "cpu_clock_expected_slowdown": 1.4758561872283742,
+        "cpu_unexplained_slowdown": 1.3933489696053483,
+        "gpu_sclk_baseline_mhz": 2700,
+        "gpu_sclk_concurrent_mhz": 2700
+      }
+    }
+  ],
+  "notes": [
+    "Ratios are associations between co-execution and throughput or latency. They are not causal attributions.",
+    "No PMU counters are available to this process (perf_event_paranoid=2), so no claim is made about DRAM controller bandwidth, bank conflicts or stalls; only uncore-capable counters could establish those.",
+    "CPU and GPU metrics count different byte definitions (docs/experiment_methodology.md); combined_effective is a sum of effective rates, not a hardware limit.",
+    "Outliers are not removed from any raw data. summaries use every measured repetition; a secondary robust analysis is available in the Python layer.",
+    "Thermal and clock values are point samples around each condition, not a continuous trace; the cooldown is recorded but is not evidence of a thermal steady state."
+  ]
+}

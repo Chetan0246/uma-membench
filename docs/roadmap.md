@@ -1,0 +1,222 @@
+# Roadmap
+
+Milestones are ordered by *what makes a result trustworthy*, then by *what expands coverage*.
+Each item states the problem, the intended design, and how it would be validated — so nothing here
+is a wish list that silently becomes a claim.
+
+M0 is the current state: engine, schema, both backends, analysis, tests.
+
+---
+
+## M0 — Skeleton (done)
+
+| Item | Evidence |
+|---|---|
+| C++20 engine, CMake/Ninja, explicit `-march`, CPU-only build path | `ctest` green, `UMB_ENABLE_VULKAN=OFF` builds |
+| CPU backend: stream read/write/copy, pointer-chase latency, N threads | measured sweep in `results/` |
+| Vulkan compute backend with runtime probing + workload guard | RADV 780M stream_read run; `stream_copy` on GPU rejected |
+| JSON metadata + CSV raw + CSV summary, atomic, completion-marked | schema documented; `verify` cross-check passes |
+| Python analysis (`summary`, `verify`, `list`, `show`, `plot`) | unittest suite; three plot kinds generated |
+| Hardware discovery from sysfs/proc, never fatal | `--print-hardware` output |
+
+Known gaps carried forward: one GPU workload, wall-clock-only timing, no pinning, no
+cache-line-granular GPU accounting.
+
+---
+
+## M1 — CPU memory engine (done)
+
+Delivered: eight CPU workloads (`sequential_read/write/rmw`, `strided_read/write`,
+`random_read/write`, `pointer_chase`), configurable sizes/threads/strides/seeds, warm-up, ≥10
+measured repetitions with per-repetition raw rows, separated setup/verification phases, per-run
+correctness verification, a safe memory budget, working-set sweeps (explicit and cache-derived),
+and the `uma-bench cpu` CLI.
+
+Two findings from this milestone that are now documented rather than assumed
+(`docs/experiment_methodology.md` §5–6):
+
+* A single-accumulator read loop is add-chain bound at ~1 load/cycle and produces a *flat* ~24 GB/s
+  line for every working set, including L1-resident data. Four independent accumulators (recorded
+  via `--accumulators`) make cache-resident sizes respond to residency (32 KiB: 84 → 97 GB/s)
+  while leaving the DRAM point unchanged. `--accumulators 1` is kept as the control.
+* Repetitions shorter than ~0.1 ms are DVFS-dominated: the same 32 KiB experiment produced medians
+  of 38.5 and 96.7 GB/s at cv ≈ 0.4. `inner_passes` now targets ≥8×10⁶ element visits per
+  repetition, which brought the same point to cv = 0.006.
+
+## M2 — Concurrent CPU+GPU contention (done)
+
+Delivered: three-condition sets (`cpu_only`, `gpu_only` when a GPU is verified, `concurrent`) with
+identical workload definitions, a two-point start gate with measured wait/skew, per-row backend in
+`raw.csv`, randomised execution order with a recorded seed, repeated sets, configurable cooldown,
+thermal/clock/energy sampling (including ~2 ms clock sampling across the measured window), RAPL
+energy per condition, derived slowdown / combined-effective / interference ratios with a clock
+accounting decomposition, CSV + JSON reports, Python analysis with bootstrap CIs and a documented
+outlier policy, and a GPU `random_read` kernel (permutation index buffer) so CPU-sequential vs
+GPU-random is measurable.
+
+Findings that shaped it (`docs/contention_methodology.md` §3):
+* A single gate before the measured phase let the CPU idle ~1.1 s while the GPU finished setup,
+  and the recorded clock showed the CPU entering the window at ~1.1 GHz instead of ~2.2 GHz — a
+  harness artefact that would have read as interference. Fixed with a gate before warm-up as well.
+* A GPU "speedup" under CPU load turned out to coincide with a higher iGPU clock, which is why the
+  clocks are sampled during the window and reported next to every ratio.
+
+## M1.1 — Measurement quality (next)
+
+The instrument is worth more than more workloads: every number still carries some unexplained
+variance.
+
+| # | Item | Design | Validation |
+|---|---|---|---|
+| 1.1 | CPU affinity pinning | optional `affinity = none\|per-thread` using `sched_setaffinity`; per-thread CPU id recorded in metadata and in a `cpu_id` raw column | A/B on the 4 MiB latency point: expect `cv` to drop; record both |
+| 1.2 | Invalid-run guard | refuse (exit 2) when `elapsed_ms < 0.01` unless `allow_short_run = true` — the `inner_passes` target makes this rare but not impossible | unit test with a deliberately tiny working set |
+| 1.3 | Crash-safe raw output | append rows to `raw.csv` per repetition, finalised at the end | kill -9 mid-run, then rerun `verify` on the partial file (must fail cleanly) |
+| 1.4 | GPU timestamp queries | `vkCmdWriteTimestamp` before/after dispatch with a calibrated `timestampPeriod`; report `gpu_kernel_ms` next to `elapsed_ms` | compare both windows on a 256 MiB dispatch; document the delta |
+| 1.8 | Cycle timing (optional) | `rdtsc` with a one-time calibration against `steady_clock`, recorded per run | compare ns and cycles across a sweep; document when they diverge |
+| 1.5 | THP A/B knob | `thp = advise\|never` per run (`madvise`) | 4 MiB and 64 MiB latency/bandwidth pairs |
+| 1.6 | Frequency sampling | sample `scaling_cur_freq` around each repetition (no privileges needed) | store `min/max` alongside `elapsed_ms`; show correlation with outliers |
+| 1.7 | Non-static timer resolution probe | measure `steady_clock` read overhead and record it in metadata | constant, cheap, makes the 1.2 rule defensible |
+
+Deliberately **not** in M1: `perf_event` counters. `perf_event_paranoid=2` on the reference machine
+blocks the uncore PMUs (`amd_umc`, `amd_l3`, `amd_df`) that would make bandwidth counters
+meaningful, and `dmesg_restrict=1` plus the 8 MiB `memlock` limit mean a privileged helper is
+required. A privileged path would be documented as such, with a degraded non-root mode — never
+silently approximated.
+
+## M5 — Validity audit (done)
+
+Independent audit of the repository against 16 failure modes, with severity, location, distortion
+and correction for each finding: `docs/research_validity_audit.md`. Fixed with regression tests:
+non-coherent Vulkan mapped-memory flush/invalidate (critical), worker-exception barrier deadlock
+(high, now one shared harness in `src/parallel_reps.h`), GPU byte-counting rule in metadata (high),
+atomic optimisation sink (medium), per-run thermal/clock recording (medium), matched-configuration
+backend comparison (medium), counted-byte notes in interference rows (medium), complete
+reproduction commands + recorded `sets` (low).
+
+Open items carried into the roadmap: aggregate chase hop count (2.1), KV block padding (6.2),
+XOR-fold strength (10.3), `repetitions >= 2` (13.1), strided block-order tail (9.2), coverage-plot
+axis (14.2).
+
+## M4 — Research analysis pipeline (done)
+
+Delivered: `analysis/analyze.py` (pandas + matplotlib) → Markdown report, `summary.json`,
+5 CSV tables and 10 PNG figures, covering working-set/stride/thread sweeps, sequential-vs-random,
+CPU/GPU/concurrent throughput, interference, KV operations, run-to-run variability and a
+coverage matrix. Statistics are recomputed from raw measured rows (setup/verification excluded,
+outliers counted not removed); experiments are grouped by a hardware+software provenance key and
+never mixed; every analysis is produced or reported as *insufficient data* with a reason; figure
+series vary exactly one configuration field; synthetic datasets are excluded by default and
+banner-flagged when included. Tests: 20 unit/integration tests plus a CTest end-to-end run on the
+labelled synthetic dataset.
+
+## M3 — KV workload model (done)
+
+Delivered: seven KV-shaped operations (`scan`, `scoring`, `topk`, `gather`, `compact`, `quant`,
+`metadata`) over a synthetic pool with an explicitly documented layout; fp32 + fp16 *storage* (with
+bf16/fp8/int8-storage rejected explicitly); per-operation traffic accounting that distinguishes
+useful bytes from total traffic; allocation/init/reference/verify reported in separate phases;
+per-run reference validation (XOR folds, bitwise scores, index arrays, `memcmp`, int8 intermediate);
+deterministic top-k with a documented tie rule and NaN rejection; a minimal JSON reader for workload
+profiles; four checked-in profiles; a Python report with plots; and 5 new test files.
+
+Findings (documented in `docs/kv_workload_model.md` §9–11):
+* `block_scoring` on fp16 storage is conversion-bound: 5.5 GB/s versus 22.2 GB/s for fp32 at
+  identical element counts, i.e. the scalar binary16→float32 conversion (~1 element/cycle) is the
+  limit, not memory. Vectorized conversion is the next step; until then the number must not be read
+  as a memory rate.
+* A single-accumulator sum-of-squares made the same op measure add latency; four lanes plus the
+  F16C conversion instruction raised it from 3.2 to 5.7 GB/s while leaving scan (23 GB/s) unchanged,
+  which is the check that the change did not inflate a memory-bound result.
+
+## M2 — Workload coverage
+
+| # | Item | Notes |
+|---|---|---|
+| 2.1 | ~~Stride as a first-class sweep dimension~~ | done in M1 (`--stride`, and `strided_*` vs `sequential_*` are distinct workloads) |
+| 2.2 | GPU write/copy kernels | parity with the CPU backend; the GPU currently implements read kernels (`strided_read`, `sequential_read`, `random_read`) |
+| 2.9 | RMW variants (atomic add, dependent chain add) | separates store-buffer effects from read-modify-write ordering |
+| 2.10 | GPU-side concurrency within a stream | several queues / dispatch sizes instead of one queue, to test whether the GPU-side interference scales with occupancy |
+| 4.7 | Vectorized FP16 conversion in the KV kernels | 8 elements per instruction instead of 1; unlocks a memory-bound `scoring` measurement (see M3 findings) |
+| 4.8 | Real KV traces | validate the synthetic model against a recorded attention access pattern before any claim about real-model behaviour |
+| 5.2 | Warn below 5 measured repetitions | audit 13.1: `repetitions >= 2` currently passes; a stdev from two samples is not a spread |
+| 5.3 | Index-mixed KV fold | audit 10.3: strengthens `scan`/`metadata` verification against a slot visited twice |
+| 5.4 | Exact aggregate chase latency | audit 2.1: divide by the maximum per-thread hop count |
+| 5.1 | Multi-machine report merging | the pipeline refuses to mix provenance groups; a deliberate "compare two machines" view (with the difference stated) would be a separate, explicit analysis |
+| 2.3 | Cache-line-granular GPU reads | read `uvec4` per node so `useful == traffic` at ≥ 16 B steps; report both metrics during the transition |
+| 2.4 | Read/write mix | `mix_ratio` parameter and a `stream_mixed` workload (RFO effects become measurable rather than argued about) |
+| 2.5 | Software prefetch variants | `prefetch_distance = 0\|N` on the streaming loop |
+| 2.6 | ~~Random-order streaming~~ | done in M1 (`random_read`/`random_write`, exact counted bytes via a permutation) |
+| 2.7 | Thread-count *sweep flag* | sizes/stride are sweepable; a thread-count sweep is still manual (`--threads N` per run) |
+| 2.8 | Verification for every workload | extend the host/GPU fold check to write and copy kernels |
+
+## M3 — UMA-specific experiments (the reason this project exists)
+
+| # | Item | Design sketch |
+|---|---|---|
+| 3.1 | Carveout vs GTT sizing | record the split (already in metadata) and pair it with a bandwidth probe below/above the carveout; the split itself is a measurable variable |
+| 3.2 | Zero-copy vs staged transfer | a `staging` mode using `HOST_VISIBLE` (non-device-local) + explicit copy, to quantify what the UMA mapping actually buys on this device |
+| 3.3 | ~~Concurrent CPU+GPU contention~~ | done in M2 (three conditions, shared gates, ratios) |
+| 3.4 | Bandwidth partitioning | CPU thread count × GPU dispatch size matrix (`steady-state` degradation, not best-case) |
+| 3.5 | Page granularity effects | 4 KiB vs 2 MiB mapping granularity for the GPU window (THP interaction) |
+| 3.6 | Power/thermal envelope | partially done in M2 (RAPL joules per condition, GPU power, temperatures); still missing J/byte normalisation and a per-engine split |
+
+Validation for 3.3–3.4 needs care: contention results must be reported as *differences between
+recorded configurations*, never as absolute promises.
+
+## M4 — KV-cache workloads
+
+| # | Item | Notes |
+|---|---|---|
+| 4.0 | ~~KV workload model~~ | done in M3 (`kv` subcommand, 7 operations, validated) |
+| 4.1 | Paged KV gather | page-table indirection over 4 KiB pages of FP16 keys/values; bandwidth and latency under fragmentation |
+| 4.2 | Head-dim gathers | 64/128-element rows, i.e. 128 B / 256 B — deliberately cache-line-adjacent sizes |
+| 4.3 | Batched decode simulation | 1–64 sequences × 1 token, measuring effective bytes/token |
+| 4.4 | Cache-size sweep | working set vs residency, using the existing sweep machinery |
+| 4.5 | Eviction/replacement patterns | LRU-ish reuse distances vs the pure random chase, to quantify the gap between our worst case and a real workload |
+| 4.6 | GPU-side KV gather | the same access pattern as a Vulkan kernel, including a cache-line-granular variant |
+
+## M5 — Near-memory computing research
+
+| # | Item | Notes |
+|---|---|---|
+| 5.1 | LDS-resident kernels | sweep workgroup size and 64 KiB LDS usage on the 780M; measure the LDS/global crossover |
+| 5.2 | `VK_KHR_cooperative_matrix` path | confirmed present (report §5.3): matrix bandwidth vs plain loads |
+| 5.3 | Compute-intensity sweep | ops/byte ladder to locate the crossover from memory- to compute-bound |
+| 5.4 | On-die reduction patterns | subgroup reductions vs atomics for the fold, measured rather than assumed |
+
+True near-memory/analog devices are out of scope: nothing on this machine can execute them, and
+simulation results would need their own validation methodology before being published here.
+
+## Cross-cutting
+
+| Item | Status / requirement |
+|---|---|
+| CI matrix (CPU-only build, with-Vulkan build, clang build) | not set up; clang is not installed on the reference machine (repo has 22.1.8) |
+| Licence | **missing** — must be chosen by the owner before the project is meaningfully open source (MIT/Apache-2.0 suggested) |
+| Packaging (distro package, wheel for the Python module) | not started; `python/pyproject.toml` exists |
+| Dataset publication | a run directory is self-describing; a `docs/publishing.md` with a manifest/tarball convention is needed |
+| Schema golden test | pin `metadata.json`/`raw.csv` byte-for-byte for a fixed config |
+| Config parser fuzzing | the parser is small but is the only untrusted-input surface |
+| Multi-machine result merging | `verify` works per directory; a `merge` subcommand would need a cross-machine comparability policy first |
+| Windows/macOS | out of scope; the hardware discovery is Linux-specific by design |
+
+## Explicitly rejected (with reasons)
+
+| Option | Why not |
+|---|---|
+| ROCm/HIP backend | Not installed; gfx1103 support unverified (report §5.1). Shipping an unexecutable code path would violate the project's own rule. Revisit only after `rocminfo` + a working HIP kernel are verified on the target machine. |
+| OpenCL backend | Zero platforms available (report §5.2); `mesa-libOpenCL` would add a runtime that still cannot be verified against RADV here. |
+| NPU (XDNA) backend | `/dev/accel/accel0` exists, but no user-space toolchain was verified. Discovery is recorded; execution is not claimed. |
+| `-march=native` as default | Maps to znver4 on this Zen 5 part and is not reproducible (report §6). |
+| `perf`-based bandwidth counters in default mode | Blocked by `perf_event_paranoid=2`; would require a root helper. |
+| Hard-coded cache sizes / peak bandwidth tables | Fabrication. All hardware facts are discovered or recorded as unknown. |
+| JSON config input | Would need a hand-written parser in the measurement path or a third-party dependency. Line-oriented config + JSON output was chosen instead. |
+
+## Ordering rationale
+
+1. **M1 before M2/M3.** More workloads computed from a noisy clock with unpinned threads produce
+   more numbers, not more knowledge. The 4 MiB latency point (`cv = 0.30`) is the concrete
+   motivation.
+2. **M3 before M4.** The UMA contention question is the project's differentiator; KV-cache
+   workloads are a special case of the access patterns M2/M3 will already provide.
+3. **M5 last.** Near-memory experiments need a stable, low-variance instrument to be meaningful.

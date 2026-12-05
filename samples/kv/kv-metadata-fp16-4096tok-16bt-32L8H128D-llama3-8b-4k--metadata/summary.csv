@@ -1,0 +1,9 @@
+experiment_id,backend,workload,scope,thread_id,metric,unit,n,mean,median,stdev,min,max,p05,p95,p99,cv,outliers
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,blocks,count,10,8192,8192,0,8192,8192,8192,8192,8192,0,0
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,effective_bandwidth_gbps,GB/s,10,5.3924455112844303,6.0000143438421638,2.676502729480176,0.95109969450914655,8.815711595372612,1.3542642931152542,8.7318726632538706,8.798943808948863,0.49634302727384594,0
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,elapsed_ms,ms,10,0.038729199999999998,0.022071500000000001,0.038563807870996239,0.014868000000000001,0.13781099999999999,0.01501245,0.10772984999999993,0.13179477000000001,0.99572952374426116,2
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,elements,count,10,8192,8192,0,8192,8192,8192,8192,8192,0,0
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,selected_blocks_visited,count,10,0,0,0,0,0,0,0,0,0,0
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,total_traffic_bytes,B,10,131072,131072,0,131072,131072,131072,131072,131072,0,0
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,total_traffic_gbps,GB/s,10,5.3924455112844303,6.0000143438421638,2.676502729480176,0.95109969450914655,8.815711595372612,1.3542642931152542,8.7318726632538706,8.798943808948863,0.49634302727384594,0
+kv-metadata-fp16-4096tok-16bt-32L8H128D-llama3-8b-4k--metadata,cpu,kv_metadata_traversal,aggregate,-1,useful_bytes,B,10,131072,131072,0,131072,131072,131072,131072,131072,0,0
