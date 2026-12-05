@@ -15,6 +15,12 @@
 
 #include "umembench/kv.h"
 
+#include "umembench/error.h"
+
+#if UMB_HAVE_VULKAN
+#include "../vulkan_common.h"
+#endif
+
 #if UMB_HAVE_VULKAN
 
 #include <vulkan/vulkan.h>
@@ -87,6 +93,8 @@ struct Context {
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkQueryPool query_pool = VK_NULL_HANDLE;
   std::uint32_t query_count = 0;
+  std::uint32_t max_workgroups_x = 0;   // VkPhysicalDeviceLimits::maxComputeWorkGroupCount[0]
+  std::uint64_t heap_bytes = 0;         // size of the heap the operands live in
   bool coherent = true;
   bool staged = false;
   bool timed = false;
@@ -113,14 +121,6 @@ struct Context {
   }
 };
 
-std::uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties& mem, VkMemoryPropertyFlags want) {
-  for (std::uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
-    if ((mem.memoryTypes[i].propertyFlags & want) == want) return i;
-  }
-  throw Error(ErrorCode::BackendUnavailable,
-              "kv vulkan: no memory type satisfies the required property flags");
-}
-
 void create_context(Context& ctx, const Spec& spec) {
   VkApplicationInfo app{};
   app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -131,46 +131,20 @@ void create_context(Context& ctx, const Spec& spec) {
   info.pApplicationInfo = &app;
   check(vkCreateInstance(&info, nullptr, &ctx.instance), "vkCreateInstance");
 
-  std::uint32_t count = 0;
-  vkEnumeratePhysicalDevices(ctx.instance, &count, nullptr);
-  if (count == 0) throw Error(ErrorCode::BackendUnavailable, "kv vulkan: no physical device");
-  std::vector<VkPhysicalDevice> devices(count);
-  vkEnumeratePhysicalDevices(ctx.instance, &count, devices.data());
-
-  // Prefer an integrated GPU (this tool targets UMA), otherwise the first compute device.
-  int best = -1;
-  int best_rank = 99;
-  for (std::uint32_t i = 0; i < count; ++i) {
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(devices[i], &props);
-    std::uint32_t families = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, nullptr);
-    std::vector<VkQueueFamilyProperties> fams(families);
-    vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, fams.data());
-    int compute_family = -1;
-    for (std::uint32_t f = 0; f < families; ++f) {
-      if ((fams[f].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
-        compute_family = static_cast<int>(f);
-        break;
-      }
-    }
-    if (compute_family < 0) continue;
-    const int rank = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 0
-                     : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1
-                                                                               : 2;
-    if (rank < best_rank) {
-      best_rank = rank;
-      best = static_cast<int>(i);
-      ctx.family = static_cast<std::uint32_t>(compute_family);
-      ctx.timestamp_period_ns = props.limits.timestampPeriod;
-      ctx.timestamp_mask = fams[compute_family].timestampValidBits >= 64
-                               ? ~0ull
-                               : ((1ull << fams[compute_family].timestampValidBits) - 1ull);
-      ctx.timed = fams[compute_family].timestampValidBits > 0 && props.limits.timestampPeriod > 0.0f;
-    }
+  vulkan_common::ComputeDevice chosen;
+  std::string device_error;
+  if (!vulkan_common::pick_compute_device(ctx.instance, spec.vulkan_device_index,
+                                          /*allow_software=*/true, &chosen, &device_error)) {
+    throw Error(ErrorCode::BackendUnavailable, "kv vulkan: " + device_error);
   }
-  if (best < 0) throw Error(ErrorCode::BackendUnavailable, "kv vulkan: no compute device");
-  ctx.physical = devices[static_cast<std::size_t>(best)];
+  ctx.physical = chosen.physical;
+  ctx.family = chosen.queue_family;
+  ctx.timestamp_period_ns = chosen.timestamp_period_ns;
+  ctx.timestamp_mask = chosen.timestamp_valid_bits >= 64
+                           ? ~0ull
+                           : ((1ull << chosen.timestamp_valid_bits) - 1ull);
+  ctx.timed = chosen.timestamps_supported;
+  ctx.max_workgroups_x = chosen.max_workgroups_x;
 
   const float priority = 1.0f;
   VkDeviceQueueCreateInfo queue_info{};
@@ -188,14 +162,17 @@ void create_context(Context& ctx, const Spec& spec) {
   VkPhysicalDeviceMemoryProperties mem{};
   vkGetPhysicalDeviceMemoryProperties(ctx.physical, &mem);
   ctx.staged = (spec.gpu_memory == GpuMemoryMode::Staged);
-  ctx.mem_type = find_memory_type(
-      mem, ctx.staged ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                      : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+  ctx.mem_type = vulkan_common::find_memory_type(
+      mem, 0xFFFFFFFFu,
+      ctx.staged ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                 : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
   ctx.coherent =
       (mem.memoryTypes[ctx.mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+  ctx.heap_bytes = mem.memoryHeaps[mem.memoryTypes[ctx.mem_type].heapIndex].size;
   if (ctx.staged) {
-    ctx.staging_type = find_memory_type(mem, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    ctx.staging_type = vulkan_common::find_memory_type(
+        mem, 0xFFFFFFFFu,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   }
 
   VkCommandPoolCreateInfo pool_info{};
@@ -457,6 +434,23 @@ GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps) {
       throw Error(ErrorCode::BackendUnavailable, "kv vulkan: unsupported op");
   }
 
+  // Pre-flight the device heap. Without this a too-large geometry fails inside
+  // vkAllocateMemory, where the message does not say which limit was hit (budget, device
+  // heap, or the extra staging copy that staged mode needs).
+  {
+    std::uint64_t device_bytes = 0;
+    for (const auto& op : operands) device_bytes += op.bytes;
+    const std::uint64_t staging_bytes = ctx.staged ? device_bytes : 0;
+    if (device_bytes > ctx.heap_bytes) {
+      throw Error(ErrorCode::Config,
+                  "kv vulkan: this geometry needs " + std::to_string(device_bytes) +
+                      " B of device memory + " + std::to_string(staging_bytes) +
+                      " B of staging, but the selected heap holds " +
+                      std::to_string(ctx.heap_bytes) +
+                      " B; use a smaller pool, zero-copy, or --backend cpu");
+    }
+  }
+
   for (auto& op : operands) create_operand(ctx, op);
   for (auto& op : operands) {
     if (op.input) upload_operand(ctx, op);
@@ -511,6 +505,17 @@ GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps) {
       break;
     default:
       break;
+  }
+
+  // A dispatch with more workgroups than the device allows is an invalid call (undefined
+  // behaviour, usually device-lost). Scoring and quant use one workgroup per block, so a
+  // large geometry can reach this: the mistral_7b_32k profile needs 65536 workgroups, which
+  // is one over the 65535 that many devices report.
+  if (ctx.max_workgroups_x != 0 && groups > ctx.max_workgroups_x) {
+    throw Error(ErrorCode::Config,
+                "kv vulkan: this geometry needs " + std::to_string(groups) +
+                    " workgroups, the device allows " + std::to_string(ctx.max_workgroups_x) +
+                    "; reduce tokens/layers or run with --backend cpu");
   }
 
   VkCommandBufferBeginInfo begin{};
@@ -623,15 +628,9 @@ GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps) {
   pass.memory_mode = std::string(to_string(ctx.staged ? GpuMemoryMode::Staged
                                                       : GpuMemoryMode::ZeroCopy));
   {
-    std::string flags;
     VkPhysicalDeviceMemoryProperties mem{};
     vkGetPhysicalDeviceMemoryProperties(ctx.physical, &mem);
-    const VkMemoryPropertyFlags f = mem.memoryTypes[ctx.mem_type].propertyFlags;
-    if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) flags += "DEVICE_LOCAL|";
-    if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) flags += "HOST_VISIBLE|";
-    if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) flags += "HOST_COHERENT|";
-    if (!flags.empty()) flags.pop_back();
-    pass.memory_type_flags = flags;
+    pass.memory_type_flags = vulkan_common::memory_flags_string(mem, ctx.mem_type);
     pass.heap_index = mem.memoryTypes[ctx.mem_type].heapIndex;
   }
   pass.timestamp_supported = ctx.timed;

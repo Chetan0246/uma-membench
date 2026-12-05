@@ -100,10 +100,36 @@ std::uint64_t work_items(const Spec& spec, const Workspace& ws) {
 
 bool is_serial_op(Op op) { return op == Op::TopKSelection; }
 
+/// Host-side quantization error of the GPU output. Decoding the pool is expensive, so it
+/// is measured once per experiment and reused for every emitted repetition.
+struct QuantError {
+  float max_abs = 0.0f;
+  double mean_abs = 0.0;
+};
+
+QuantError measure_quant_error(const Spec& spec, const Workspace& ws) {
+  QuantError error;
+  if (spec.op != Op::QuantDequant) return error;
+  const std::uint64_t per_block = spec.geometry.elements_per_block();
+  const std::uint64_t k = ws.selected.size();
+  const std::uint64_t elements = k * per_block;
+  double sum = 0.0;
+  for (std::uint64_t i = 0; i < elements; ++i) {
+    const std::uint64_t block = ws.selected[i / per_block];
+    const float original =
+        load_element(ws.pool, block * per_block + (i % per_block), spec.geometry.dtype);
+    const float diff = std::fabs(ws.quant_out[i] - original);
+    sum += static_cast<double>(diff);
+    error.max_abs = std::max(error.max_abs, diff);
+  }
+  error.mean_abs = elements > 0 ? sum / static_cast<double>(elements) : 0.0;
+  return error;
+}
+
 /// Metrics for one GPU repetition. Same names as the CPU path so the analysis layer can
 /// compare them directly, plus the device-side split (kernel/e2e/transfer).
 std::vector<Measurement> gpu_metrics(const Spec& spec, const Traffic& traffic,
-                                     const GpuRepTiming& timing, const Workspace& ws) {
+                                     const GpuRepTiming& timing, const QuantError& quant_error) {
   const double e2e_ms = timing.e2e_ms > 0.0 ? timing.e2e_ms : 1e-9;
   std::vector<Measurement> metrics{
       Measurement{"effective_bandwidth_gbps",
@@ -130,25 +156,8 @@ std::vector<Measurement> gpu_metrics(const Spec& spec, const Traffic& traffic,
     }
   }
   if (spec.op == Op::QuantDequant) {
-    // The GPU wrote the dequantized output; measure its error against the source on the
-    // host, exactly like the CPU path does inside the kernel.
-    const std::uint64_t k = ws.selected.size();
-    const std::uint64_t elements = k * spec.geometry.elements_per_block();
-    double sum = 0.0;
-    float worst = 0.0f;
-    for (std::uint64_t i = 0; i < elements; ++i) {
-      const std::uint64_t block = ws.selected[i / spec.geometry.elements_per_block()];
-      const std::uint64_t offset = i % spec.geometry.elements_per_block();
-      const float original =
-          load_element(ws.pool, block * spec.geometry.elements_per_block() + offset,
-                       spec.geometry.dtype);
-      const float diff = std::fabs(ws.quant_out[i] - original);
-      sum += static_cast<double>(diff);
-      worst = std::max(worst, diff);
-    }
-    metrics.push_back(Measurement{"max_abs_error", worst, "unit"});
-    metrics.push_back(Measurement{"mean_abs_error",
-                                  elements > 0 ? sum / static_cast<double>(elements) : 0.0, "unit"});
+    metrics.push_back(Measurement{"max_abs_error", quant_error.max_abs, "unit"});
+    metrics.push_back(Measurement{"mean_abs_error", quant_error.mean_abs, "unit"});
   }
   return metrics;
 }
@@ -475,6 +484,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   GpuKvPass gpu_pass;
   const bool on_gpu = (spec.backend == Backend::Vulkan);
   OpOutcome gpu_outcome;  // element/block counts for the emitted rows
+  QuantError quant_error;  // measured once after the GPU pass
 
   if (on_gpu) {
     gpu_pass = run_kv_op_gpu(spec, ws, total_reps);
@@ -487,6 +497,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
     outcome.gpu.timestamp_supported = gpu_pass.timestamp_supported;
     outcome.gpu.timestamp_period_ns = gpu_pass.timestamp_period_ns;
     outcome.gpu.timestamp_valid_bits = gpu_pass.timestamp_valid_bits;
+    quant_error = measure_quant_error(spec, ws);
     gpu_outcome.elements_visited = traffic.elements;
     gpu_outcome.blocks_visited = traffic.blocks;
     gpu_outcome.selected = static_cast<std::uint64_t>(spec.selected());
@@ -547,7 +558,8 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
     row.thread_id = -1;
     row.phase = warm ? Phase::Warmup : Phase::Measured;
     row.backend = on_gpu ? Backend::Vulkan : Backend::Cpu;
-    row.metrics = on_gpu ? gpu_metrics(spec, traffic, gpu_pass.reps[static_cast<std::size_t>(rep)], ws)
+    row.metrics = on_gpu ? gpu_metrics(spec, traffic,
+                                       gpu_pass.reps[static_cast<std::size_t>(rep)], quant_error)
                          : measured_metrics(spec, traffic,
                                             windows[static_cast<std::size_t>(rep)], merged);
     outcome.records.push_back(row);
@@ -588,13 +600,16 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
 
   outcome.finished_utc = now_utc_iso8601();
   outcome.wall_seconds = wall.elapsed_s();
-  write_results(dir.string(), cfg, hw, outcome);
 
+  // Write only after the verdict: metadata.json is the "this run completed" marker, so a
+  // run that failed verification must leave no marker at all (documented in
+  // docs/result_schema.md §5.3, and now true for the KV driver as well).
   if (!mismatch.empty()) {
     throw Error(ErrorCode::Verification,
                 "kv reference comparison failed for " + std::string(cli_name(spec.op)) + ": " +
-                    mismatch + "(artefacts in " + dir.string() + ")");
+                    mismatch + "(no artefacts written)");
   }
+  write_results(dir.string(), cfg, hw, outcome);
 
   if (summary != nullptr) {
     std::vector<double> useful_values;

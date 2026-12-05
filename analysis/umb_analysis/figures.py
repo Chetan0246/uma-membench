@@ -85,7 +85,7 @@ def _series(table: pd.DataFrame, keys: Sequence[str]) -> Iterable[tuple[dict, pd
 # 1 / 2. working-set sweeps
 # ---------------------------------------------------------------------------
 def _sweep_figure(comparison: Comparison, out_dir: Path, dpi: int, *, key: str, title: str,
-                  metric_label: str, group_keys: Sequence[str]) -> FigureResult:
+                  group_keys: Sequence[str]) -> FigureResult:
     if not comparison.ok:
         return _skipped(key, title, comparison.reason)
     table = comparison.table
@@ -129,14 +129,12 @@ def _sweep_figure(comparison: Comparison, out_dir: Path, dpi: int, *, key: str, 
 def ws_vs_throughput(comparison: Comparison, out_dir: Path, dpi: int) -> FigureResult:
     return _sweep_figure(comparison, out_dir, dpi, key="01_working_set_vs_throughput",
                          title="Working-set size vs throughput",
-                         metric_label="effective bandwidth (GB/s)",
                          group_keys=["workload", "backend", "threads", "stride_bytes"])
 
 
 def ws_vs_latency(comparison: Comparison, out_dir: Path, dpi: int) -> FigureResult:
     return _sweep_figure(comparison, out_dir, dpi, key="02_working_set_vs_latency",
                          title="Working-set size vs latency (dependent loads)",
-                         metric_label="latency per access (ns)",
                          group_keys=["workload", "backend", "threads", "stride_bytes"])
 
 

@@ -317,3 +317,19 @@ TEST(dtype_vocabulary_is_explicit_about_support) {
   CHECK(element_bytes(DType::Fp16) == 2);
   CHECK(element_bytes(DType::Fp32) == 4);
 }
+
+TEST(quant_rejects_a_block_that_is_not_a_multiple_of_four_elements) {
+  // The kernel packs four int8 values per word; a two-element block would silently drop
+  // both and fail later with an opaque kernel mismatch.
+  Spec spec = small_spec(Op::QuantDequant);
+  spec.geometry.block_tokens = 1;
+  spec.geometry.kv_heads = 1;
+  spec.geometry.head_dim = 2;  // elements_per_block = 2
+  bool rejected = false;
+  try {
+    validate(spec);
+  } catch (const Error& e) {
+    rejected = std::string(e.what()).find("multiple of 4") != std::string::npos;
+  }
+  CHECK(rejected);
+}

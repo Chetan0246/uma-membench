@@ -135,6 +135,26 @@ Implemented and verified:
   `eta_gpu` and `eta_kernel`, writes `kv_cpu_vs_gpu_roofline.csv` plus a vector-PDF breakeven
   figure; `analysis/tests/test_roofline.py` covers the required properties.
 
+### Review follow-up (ponytail-review of 29771c4) — all 10 findings fixed
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A failed verification still wrote `metadata.json` stamped `complete` | the KV driver now throws before `write_results`, so a mismatch leaves no artefact (matches `docs/result_schema.md` §5.3) |
+| 2 | `kv_scoring`/`kv_quant` dispatched one workgroup per block with no device-limit check | `pick_compute_device` records `maxComputeWorkGroupCount[0]`; a too-large geometry fails with the required/allowed counts and points at `--backend cpu` |
+| 3 | `transfer_ms = -1` on devices without timestamps | zero-copy always reports `0.0`; the `-1` sentinel can no longer reach the CSV |
+| 4 | `--vulkan-device` ignored by `kv --backend vulkan` | `kv::Spec::vulkan_device_index` + CLI flag; explicit indices are honoured and a missing index fails loudly |
+| 5 | `verify_gpu_against_reference` had no test | three new cases: matching pass accepted for all five op classes, corruption caught for exact/tolerance classes, and the ±1 LSB rule pinned (1 LSB accepted, 3 rejected) |
+| 6 | GPU quant recomputed its host-side error per repetition | measured once after the pass and reused for every emitted row |
+| 7 | Vulkan setup duplicated in `kv_vulkan.cpp` and `vulkan_backend.cpp` | new `src/vulkan_common.{h,cpp}` owns device ranking, the explicit-index rule, `find_memory_type` and the flags string; both callers use it (net −120 lines) |
+| 8 | `kv_quant` silently dropped elements when a block was not a multiple of four | `validate()` rejects such geometries with the element count in the message |
+| 9 | KV device allocation had no heap pre-flight | the executor sums operand + staging bytes and fails with all three numbers before allocating (the "one staging buffer" part of the finding was wrong: staged mode doubles memory by design, so only the diagnosis was fixed) |
+| 10 | `metric_label` parameter never read | deleted, with both call sites |
+
+Verification after the fixes: 0 warnings (with and without Vulkan), `ctest` 2/2 in both builds,
+123 C++ cases (was 119), 30 pytest cases, 19 stdlib cases, and all ten gate runs (5 ops × 2 memory
+modes) still `verify: match`, exit 0. `B_gpu_peak` 40.5 GB/s, `T_dispatch_min` 0.0595 ms
+(re-measured).
+
 ### M5 gate outcome
 
 | Criterion | Result |

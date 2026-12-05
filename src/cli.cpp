@@ -161,6 +161,7 @@ KV mode (synthetic KV-cache operations; see docs/kv_workload_model.md):
   --pin <none|physical|compact>  worker affinity (default none; recorded in metadata)
   --backend <cpu|vulkan>         KV execution engine (default cpu)
   --gpu-memory <zero-copy|staged> Vulkan memory path (default zero-copy)
+  --vulkan-device <index>        select a Vulkan device explicitly (default: rank them)
   --threads <n> --warmup <n> --repetitions <n> --seed <n> --max-size <size>
   --out <dir> --force --no-validate --dry-run --print-profile
 
@@ -379,6 +380,13 @@ CliOptions parse_kv_cli(const std::vector<std::string>& args, std::size_t i) {
       const std::string value = next_value(arg);
       if (!kv::parse_dtype(value, options.kv_spec.geometry.dtype)) {
         throw Error(ErrorCode::Usage, "--dtype expects fp32|fp16, got '" + value + "'");
+      }
+    } else if (arg == "--vulkan-device") {
+      const std::string value = next_value(arg);
+      try {
+        options.kv_spec.vulkan_device_index = std::stoi(value);
+      } catch (const std::exception&) {
+        throw Error(ErrorCode::Usage, "--vulkan-device expects an integer, got '" + value + "'");
       }
     } else if (arg == "--gpu-memory") {
       const std::string value = next_value(arg);

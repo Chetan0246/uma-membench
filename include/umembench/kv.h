@@ -128,6 +128,9 @@ struct Spec {
   /// Execution engine. Vulkan supports scan/scoring/gather/compact/quant; topk and
   /// metadata are refused with exit code 3 rather than faked.
   Backend backend = Backend::Cpu;
+  /// -1 = rank devices automatically (integrated first). >= 0 selects that Vulkan device
+  /// index explicitly, and fails when it does not exist or has no compute queue.
+  int vulkan_device_index = -1;
   std::string label;     // profile name, used in the experiment id
 
   /// Resolved number of selected blocks (>= 1, <= blocks()).

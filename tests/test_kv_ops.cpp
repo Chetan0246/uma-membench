@@ -282,3 +282,116 @@ TEST(scan_and_metadata_folds_are_position_sensitive) {
   const OpOutcome fb = run_op(other, b.ws, 1);
   CHECK(fa.checksum != fb.checksum);
 }
+
+// ---------------------------------------------------------------------------
+// The GPU verifier is the only thing between a shader bug and a published GPU number.
+// These tests need no device: they populate the workspace the way the GPU would and check
+// that the verifier accepts a match and rejects corruption for each tolerance class.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// Copies the CPU reference outputs into the "measured" slots, as a correct GPU pass would.
+void copy_reference_to_measured(const Spec& spec, Workspace& ws) {
+  const Geometry& g = spec.geometry;
+  const std::size_t k = ws.selected.size();
+  switch (spec.op) {
+    case Op::GatherBlocks:
+    case Op::CopyCompact:
+      std::memcpy(ws.dst, ws.ref_dst, k * g.block_bytes());
+      if (spec.op == Op::CopyCompact) {
+        std::memcpy(ws.dst_meta, ws.ref_dst_meta, k * kMetaBytes);
+      }
+      break;
+    case Op::QuantDequant: {
+      const std::size_t n = k * g.elements_per_block();
+      std::memcpy(ws.quant_i8, ws.ref_quant_i8, n * sizeof(std::int8_t));
+      std::memcpy(ws.quant_out, ws.ref_quant_out, n * sizeof(float));
+      break;
+    }
+    case Op::BlockScoring:
+      std::memcpy(ws.scores, ws.ref_scores, static_cast<std::size_t>(g.score_bytes()));
+      break;
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
+TEST(gpu_verifier_accepts_a_matching_pass_for_every_op_class) {
+  if (!kv_gpu_supports(Op::FullBlockScan)) {
+    std::printf("  skipped: this build has no Vulkan support\n");
+    return;
+  }
+  for (const Op op : {Op::FullBlockScan, Op::BlockScoring, Op::GatherBlocks, Op::CopyCompact,
+                      Op::QuantDequant}) {
+    Spec spec = make_spec(op);
+    Harness h(spec);
+    const OpOutcome reference = run_op_reference(spec, h.ws);
+    copy_reference_to_measured(spec, h.ws);
+    const std::string verdict =
+        verify_gpu_against_reference(spec, h.ws, reference.checksum, reference);
+    if (!verdict.empty()) std::printf("  op=%s: %s\n", std::string(to_string(op)).c_str(), verdict.c_str());
+    CHECK(verdict.empty());
+  }
+}
+
+TEST(gpu_verifier_rejects_corrupted_outputs) {
+  if (!kv_gpu_supports(Op::FullBlockScan)) {
+    std::printf("  skipped: this build has no Vulkan support\n");
+    return;
+  }
+
+  // Exact classes: one flipped byte must be caught.
+  for (const Op op : {Op::GatherBlocks, Op::CopyCompact}) {
+    const Spec spec = make_spec(op);
+    Harness h(spec);
+    const OpOutcome reference = run_op_reference(spec, h.ws);
+    copy_reference_to_measured(spec, h.ws);
+    CHECK(verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+    h.ws.dst[7] ^= std::byte{0x01};
+    CHECK(!verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+    if (op == Op::CopyCompact) {
+      copy_reference_to_measured(spec, h.ws);
+      h.ws.dst_meta[3] ^= std::byte{0x10};
+      CHECK(!verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+    }
+  }
+
+  // Scan: a wrong fold is caught.
+  {
+    const Spec spec = make_spec(Op::FullBlockScan);
+    Harness h(spec);
+    const OpOutcome reference = run_op_reference(spec, h.ws);
+    CHECK(verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+    CHECK(!verify_gpu_against_reference(spec, h.ws, reference.checksum ^ 1u, reference).empty());
+  }
+
+  // Scoring: a doubled score is far outside the tolerance.
+  {
+    const Spec spec = make_spec(Op::BlockScoring, DType::Fp16);
+    Harness h(spec);
+    const OpOutcome reference = run_op_reference(spec, h.ws);
+    copy_reference_to_measured(spec, h.ws);
+    CHECK(verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+    reinterpret_cast<float*>(h.ws.scores)[0] *= 2.0f;
+    CHECK(!verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+  }
+
+  // Quant: one LSB is allowed by contract, three is a bug.
+  {
+    Spec spec = make_spec(Op::QuantDequant, DType::Fp16);
+    spec.selected_blocks = 1;
+    Harness h(spec);
+    const OpOutcome reference = run_op_reference(spec, h.ws);
+    copy_reference_to_measured(spec, h.ws);
+    CHECK(verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+
+    const int ref_value = static_cast<int>(h.ws.ref_quant_i8[0]);
+    h.ws.quant_i8[0] = static_cast<std::int8_t>(ref_value >= 0 ? ref_value + 1 : ref_value - 1);
+    CHECK(verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+
+    h.ws.quant_i8[0] = static_cast<std::int8_t>(ref_value >= 0 ? ref_value + 3 : ref_value - 3);
+    CHECK(!verify_gpu_against_reference(spec, h.ws, reference.checksum, reference).empty());
+  }
+}

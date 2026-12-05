@@ -92,6 +92,7 @@ add_library(umembench_core STATIC
   src/cli.cpp
   src/thermal.cpp
   src/affinity.cpp
+  src/vulkan_common.cpp
   src/contention.cpp
   src/kv/kv_model.cpp
   src/kv/kv_math.cpp

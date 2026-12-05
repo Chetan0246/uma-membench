@@ -228,6 +228,13 @@ void validate(Spec& spec, const std::string& where) {
   // Ops that need a selection must end up with k >= 1.
   const bool needs_selection = spec.op == Op::TopKSelection || spec.op == Op::GatherBlocks ||
                               spec.op == Op::CopyCompact || spec.op == Op::QuantDequant;
+  if (spec.op == Op::QuantDequant && spec.geometry.elements_per_block() % 4 != 0) {
+    // The kernel packs four int8 values per 32-bit word, so a block must hold a multiple
+    // of four elements; otherwise the tail would be silently dropped and the run would
+    // fail with a kernel mismatch instead of a configuration error.
+    fail("quant_dequant needs (block_tokens * kv_heads * head_dim) to be a multiple of 4, got " +
+         std::to_string(spec.geometry.elements_per_block()));
+  }
   if (needs_selection && spec.selected() == 0) {
     fail(std::string("operation '") + std::string(cli_name(spec.op)) +
          "' needs at least one selected block; set selected_blocks or selection_ratio > 0");

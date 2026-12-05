@@ -26,6 +26,7 @@
 #include "umembench/timing.h"
 #include "umembench/version.h"
 #include "umembench/workload.h"
+#include "../vulkan_common.h"
 
 #if UMB_HAVE_VULKAN
 
@@ -83,16 +84,6 @@ std::string device_type_string(VkPhysicalDeviceType t) {
   }
 }
 
-int device_rank(VkPhysicalDeviceType t, bool allow_software) {
-  switch (t) {
-    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 0;
-    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 1;
-    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
-    case VK_PHYSICAL_DEVICE_TYPE_CPU: return allow_software ? 3 : -1;
-    default: return allow_software ? 4 : -1;
-  }
-}
-
 struct InstanceGuard {
   VkInstance instance = VK_NULL_HANDLE;
   ~InstanceGuard() {
@@ -125,111 +116,28 @@ bool create_instance(InstanceGuard& guard, std::string* error) {
 /// the metadata records *why* there is no GPU instead of an empty section.
 bool select_device(VkInstance instance, const Config& cfg, GpuProbe* probe,
                    VkPhysicalDevice* out_device, std::uint32_t* out_family) {
-  std::uint32_t count = 0;
-  VkResult r = vkEnumeratePhysicalDevices(instance, &count, nullptr);
-  if (r != VK_SUCCESS) {
-    probe->reason = std::string("vkEnumeratePhysicalDevices failed: ") + vk_result_str(r);
-    return false;
-  }
-  if (count == 0) {
-    probe->reason = "Vulkan loader reported zero physical devices";
-    return false;
-  }
-  std::vector<VkPhysicalDevice> devices(count);
-  r = vkEnumeratePhysicalDevices(instance, &count, devices.data());
-  if (r != VK_SUCCESS) {
-    probe->reason = std::string("vkEnumeratePhysicalDevices(2) failed: ") + vk_result_str(r);
+  // Ranking and the explicit-index rule live in vulkan_common so the KV executor and this
+  // backend cannot drift apart.
+  vulkan_common::ComputeDevice chosen;
+  std::string error;
+  if (!vulkan_common::pick_compute_device(instance, cfg.vulkan_device_index,
+                                          cfg.allow_software_vulkan, &chosen, &error)) {
+    probe->reason = error;
     return false;
   }
 
-  int best_score = 1 << 30;
-  int best_index = -1;
-  for (std::uint32_t i = 0; i < count; ++i) {
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(devices[i], &props);
-
-    std::uint32_t families = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, nullptr);
-    std::vector<VkQueueFamilyProperties> fams(families);
-    vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, fams.data());
-    bool has_compute = false;
-    std::uint32_t compute_family = 0;
-    for (std::uint32_t f = 0; f < families; ++f) {
-      if ((fams[f].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
-        has_compute = true;
-        compute_family = f;
-        break;
-      }
-    }
-
-    if (cfg.vulkan_device_index >= 0) {
-      if (static_cast<int>(i) != cfg.vulkan_device_index) continue;
-      if (!has_compute) {
-        probe->reason = "requested Vulkan device " + std::to_string(i) +
-                        " has no COMPUTE queue family";
-        return false;
-      }
-    } else {
-      if (!has_compute) continue;
-    }
-
-    const int rank = device_rank(props.deviceType, cfg.allow_software_vulkan);
-    if (rank < 0) continue;
-
-    if (rank < best_score) {
-      best_score = rank;
-      best_index = static_cast<int>(i);
-      *out_family = compute_family;
-    }
-  }
-
-  if (best_index < 0) {
-    probe->reason =
-        "no Vulkan physical device with a COMPUTE queue family matches the selection policy "
-        "(integrated/discrete GPU preferred; software devices require allow_software_vulkan=true)";
-    return false;
-  }
-
-  *out_device = devices[static_cast<std::size_t>(best_index)];
-  probe->selected_index = best_index;
-
-  VkPhysicalDeviceProperties props{};
-  vkGetPhysicalDeviceProperties(*out_device, &props);
-  probe->device_name = props.deviceName;
-  probe->device_type = device_type_string(props.deviceType);
-  probe->api_version = vk_version_string(props.apiVersion);
-  probe->vendor_id = props.vendorID;
-  probe->device_id = props.deviceID;
-
-  VkPhysicalDeviceDriverProperties driver{};
-  if (props.apiVersion >= VK_API_VERSION_1_2) {
-    driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-    VkPhysicalDeviceProperties2 props2{};
-    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = &driver;
-    vkGetPhysicalDeviceProperties2(*out_device, &props2);
-    probe->driver_name = driver.driverName;
-    probe->driver_info = driver.driverInfo;
-  } else {
-    probe->driver_name = "unknown (device reports Vulkan < 1.2)";
-  }
-  probe->driver_version = std::to_string(props.driverVersion);
-
-  // Timestamp capability: without valid bits the GPU cannot time a dispatch, and the
-  // backend must say so rather than report a fabricated kernel time.
-  probe->timestamp_period_ns = props.limits.timestampPeriod;
-  std::uint32_t family_count = 0;
-  vkGetPhysicalDeviceQueueFamilyProperties(*out_device, &family_count, nullptr);
-  std::vector<VkQueueFamilyProperties> families(family_count);
-  vkGetPhysicalDeviceQueueFamilyProperties(*out_device, &family_count, families.data());
-  for (std::uint32_t f = 0; f < family_count; ++f) {
-    if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
-      probe->timestamp_valid_bits = families[f].timestampValidBits;
-      break;
-    }
-  }
-  probe->timestamp_supported =
-      probe->timestamp_valid_bits > 0 && probe->timestamp_period_ns > 0.0f;
+  *out_device = chosen.physical;
+  *out_family = chosen.queue_family;
+  probe->selected_index = static_cast<int>(chosen.index);
+  probe->device_name = chosen.props.deviceName;
+  probe->device_type = device_type_string(chosen.props.deviceType);
+  probe->api_version = vk_version_string(chosen.props.apiVersion);
+  probe->vendor_id = chosen.props.vendorID;
+  probe->device_id = chosen.props.deviceID;
+  probe->driver_version = std::to_string(chosen.props.driverVersion);
+  probe->timestamp_valid_bits = chosen.timestamp_valid_bits;
+  probe->timestamp_period_ns = chosen.timestamp_period_ns;
+  probe->timestamp_supported = chosen.timestamps_supported;
   if (!probe->timestamp_supported) {
     probe->notes.emplace_back("timestamps unavailable (timestampValidBits=" +
                               std::to_string(probe->timestamp_valid_bits) +
@@ -237,12 +145,25 @@ bool select_device(VkInstance instance, const Config& cfg, GpuProbe* probe,
                               "): kernel_ms will not be reported");
   }
 
+  if (chosen.props.apiVersion >= VK_API_VERSION_1_2) {
+    VkPhysicalDeviceDriverProperties driver{};
+    driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &driver;
+    vkGetPhysicalDeviceProperties2(chosen.physical, &props2);
+    probe->driver_name = driver.driverName;
+    probe->driver_info = driver.driverInfo;
+  } else {
+    probe->driver_name = "unknown (device reports Vulkan < 1.2)";
+  }
+
   VkPhysicalDeviceMemoryProperties mem{};
-  vkGetPhysicalDeviceMemoryProperties(*out_device, &mem);
+  vkGetPhysicalDeviceMemoryProperties(chosen.physical, &mem);
   probe->heap_count = mem.memoryHeapCount;
   for (std::uint32_t h = 0; h < mem.memoryHeapCount; ++h) {
-    probe->largest_heap_bytes = std::max<std::uint64_t>(probe->largest_heap_bytes,
-                                                       mem.memoryHeaps[h].size);
+    probe->largest_heap_bytes =
+        std::max<std::uint64_t>(probe->largest_heap_bytes, mem.memoryHeaps[h].size);
   }
   for (std::uint32_t t = 0; t < mem.memoryTypeCount; ++t) {
     const VkMemoryPropertyFlags f = mem.memoryTypes[t].propertyFlags;
@@ -317,15 +238,6 @@ struct Session {
   }
 };
 
-std::uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties& mem, std::uint32_t bits,
-                               VkMemoryPropertyFlags want) {
-  for (std::uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
-    if ((bits & (1u << i)) == 0) continue;
-    if ((mem.memoryTypes[i].propertyFlags & want) == want) return i;
-  }
-  throw Error(ErrorCode::BackendUnavailable,
-              "no Vulkan memory type satisfies the required property flags");
-}
 
 RunRecord prepare_record(double alloc_ms, double init_ms, std::uint64_t bytes_allocated) {
   RunRecord rec;
@@ -479,26 +391,19 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   // a pure device-local buffer plus a host-coherent staging buffer, and the copies between
   // them are timed. Both are recorded so a staged run is never mistaken for a zero-copy one.
   const VkMemoryPropertyFlags device_flags =
-      staged ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-             : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-  const std::uint32_t mem_type = find_memory_type(mem, 0xFFFFFFFFu, device_flags);
+      staged ? static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+             : static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+  const std::uint32_t mem_type = vulkan_common::find_memory_type(mem, 0xFFFFFFFFu, device_flags);
   std::uint32_t staging_type = mem_type;
   if (staged) {
-    staging_type = find_memory_type(mem, 0xFFFFFFFFu,
-                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    staging_type = vulkan_common::find_memory_type(
+        mem, 0xFFFFFFFFu,
+        static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
   }
-  {
-    std::string flags;
-    const VkMemoryPropertyFlags f = mem.memoryTypes[mem_type].propertyFlags;
-    if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) flags += "DEVICE_LOCAL|";
-    if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) flags += "HOST_VISIBLE|";
-    if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) flags += "HOST_COHERENT|";
-    if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) flags += "HOST_CACHED|";
-    if (!flags.empty()) flags.pop_back();
-    probe.memory_type_flags = flags;
-    probe.heap_index = mem.memoryTypes[mem_type].heapIndex;
-  }
+  probe.memory_type_flags = vulkan_common::memory_flags_string(mem, mem_type);
+  probe.heap_index = mem.memoryTypes[mem_type].heapIndex;
   publish();
   // Host visibility is not coherence. On a non-coherent memory type the host must
   // flush after writing and invalidate before reading, or the GPU may read stale
@@ -532,8 +437,9 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
   VkBufferCreateInfo buffer_info{};
   buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   buffer_info.size = bytes;
-  buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      (staged ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0u);
+  buffer_info.usage = static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
+                      (staged ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                              : static_cast<VkBufferUsageFlags>(0u));
   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   check(vkCreateBuffer(s.device, &buffer_info, nullptr, &s.src), "vkCreateBuffer(src)");
 
@@ -578,8 +484,9 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
 
   VkBufferCreateInfo sink_info = buffer_info;
   sink_info.size = 16;
-  sink_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                    (staged ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0u);
+  sink_info.usage = static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
+                    (staged ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+                            : static_cast<VkBufferUsageFlags>(0u));
   check(vkCreateBuffer(s.device, &sink_info, nullptr, &s.sink), "vkCreateBuffer(sink)");
   VkMemoryRequirements sink_req{};
   vkGetBufferMemoryRequirements(s.device, s.sink, &sink_req);
@@ -900,7 +807,10 @@ void VulkanBackend::run(const RunSpec& spec, const EmitFn& emit) {
     const auto t1 = SteadyClock::now();
     // e2e_ms spans vkQueueSubmit -> fence signal, i.e. everything the caller waits for.
     const double e2e_ms = seconds_between(t0, t1) * 1e3;
-    const auto [kernel_ms, transfer_ms] = timings_from_queries();
+    const auto [kernel_ms, measured_transfer_ms] = timings_from_queries();
+    // Zero-copy stages nothing, so its transfer time is exactly 0 even on a device that
+    // cannot timestamp (the helper returns -1 there, which must never reach the CSV).
+    const double transfer_ms = staged ? std::max(0.0, measured_transfer_ms) : 0.0;
     const double overhead_ms =
         kernel_ms >= 0.0 ? std::max(0.0, e2e_ms - kernel_ms) : -1.0;
 

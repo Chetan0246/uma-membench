@@ -136,6 +136,21 @@ TEST(kv_fp16_conv_and_sweep_flags) {
                     ErrorCode::Usage);
 }
 
+TEST(kv_vulkan_device_flag_is_parsed) {
+  const CliOptions explicit_device =
+      parse({"kv", "--op", "scan", "--tokens", "256", "--layers", "1",
+             "--backend", "vulkan", "--vulkan-device", "1", "--repetitions", "3"});
+  CHECK(explicit_device.kv_backend == Backend::Vulkan);
+  CHECK(explicit_device.kv_spec.vulkan_device_index == 1);
+
+  const CliOptions automatic =
+      parse({"kv", "--op", "scan", "--tokens", "256", "--layers", "1",
+             "--backend", "vulkan", "--repetitions", "3"});
+  CHECK(automatic.kv_spec.vulkan_device_index == -1);  // rank devices
+
+  CHECK_THROWS_CODE(parse({"kv", "--op", "scan", "--vulkan-device", "x"}), ErrorCode::Usage);
+}
+
 TEST(cli_errors_are_specific) {
   CHECK_THROWS_CODE(parse({"cpu", "--size-mb", "0"}), ErrorCode::Usage);
   CHECK_THROWS_CODE(parse({"cpu", "--size-mb", "big"}), ErrorCode::Usage);
