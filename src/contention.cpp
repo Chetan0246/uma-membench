@@ -37,11 +37,13 @@
 #include "umembench/backend.h"
 #include "umembench/error.h"
 #include "umembench/hardware.h"
+#include "umembench/kv.h"
 #include "umembench/serialize.h"
 #include "umembench/stats.h"
 #include "umembench/thermal.h"
 #include "umembench/timing.h"
 #include "umembench/types.h"
+#include "umembench/version.h"
 
 namespace fs = std::filesystem;
 
@@ -183,6 +185,22 @@ std::vector<std::string> contention_order(const std::vector<std::string>& modes,
   return order;
 }
 
+ClockDecomposition decompose_slowdown(double observed_slowdown, double baseline_clock_mhz,
+                                      double concurrent_clock_mhz) {
+  ClockDecomposition out;
+  if (!(baseline_clock_mhz > 0.0) || !(concurrent_clock_mhz > 0.0)) return out;
+  out.clock_ratio = concurrent_clock_mhz / baseline_clock_mhz;
+  out.expected_slowdown = 1.0 / out.clock_ratio;
+  if (observed_slowdown > 0.0 && out.expected_slowdown > 0.0) {
+    out.unexplained_slowdown = observed_slowdown / out.expected_slowdown;
+  }
+  return out;
+}
+
+Error kv_stream_failure(const std::string& detail, ErrorCode code) {
+  return Error(code, "kv primary stream failed: " + detail);
+}
+
 const char* primary_metric(Workload workload, Backend backend) {
   if (backend == Backend::Vulkan) return "useful_word_bandwidth_gbps";
   return (workload == Workload::PointerChase) ? "latency_ns_per_access"
@@ -197,7 +215,16 @@ namespace {
 std::string scenario_label(const ContentionPlan& plan) {
   if (!plan.scenario.empty()) return internal::sanitize(plan.scenario);
   std::ostringstream os;
-  os << cli_name(plan.cpu.workload) << "-cpu__" << cli_name(plan.gpu.workload) << "-gpu";
+  if (plan.kv.enabled) {
+    // Say which operation ran and where, so an id never looks like a plain memory run.
+    os << "kv-" << kv::cli_name(plan.kv.spec.op) << '-'
+       << (plan.kv.spec.backend == Backend::Cpu ? "cpu" : "gpu") << "-primary__"
+       << cli_name(plan.kv.spec.backend == Backend::Cpu ? plan.gpu.workload
+                                                        : plan.cpu.workload)
+       << "-aggressor";
+  } else {
+    os << cli_name(plan.cpu.workload) << "-cpu__" << cli_name(plan.gpu.workload) << "-gpu";
+  }
   return internal::sanitize(os.str());
 }
 
@@ -249,6 +276,96 @@ struct ConditionResult {
   ClockSampler::Stats clocks;
 };
 
+/// Copies everything a condition records about its window out of the outcome's
+/// contention block. One place, so no condition can record a different field set.
+void fill_condition_from_outcome(ConditionResult& r) {
+  const ContentionInfo& c = r.outcome.contention;
+  r.thermal_before = c.thermal_before;
+  r.thermal_measured_start = c.thermal_measured_start;
+  r.thermal_after = c.thermal_after;
+  r.run_energy_joules = c.run_energy_joules;
+  r.wall_seconds = r.outcome.wall_seconds;
+  r.sync_warmup_wait_us = c.sync_warmup_wait_us;
+  r.sync_measured_skew_us = c.sync_measured_skew_us;
+  r.clocks.samples = c.clock_samples;
+  r.clocks.cpu_freq_mean_mhz = c.cpu_freq_measured_mean_mhz;
+  r.clocks.cpu_freq_min_mhz = c.cpu_freq_measured_min_mhz;
+  r.clocks.cpu_freq_max_mhz = c.cpu_freq_measured_max_mhz;
+  r.clocks.has_gpu = c.has_gpu_clock_samples;
+  r.clocks.gpu_sclk_mean_mhz = c.gpu_sclk_measured_mean_mhz;
+  r.clocks.gpu_sclk_min_mhz = c.gpu_sclk_measured_min_mhz;
+  r.clocks.gpu_sclk_max_mhz = c.gpu_sclk_measured_max_mhz;
+}
+
+/// Samples the thermal/clock state at the instant a measured window opens and across
+/// it. Shared by every condition (baseline, CPU+GPU concurrent, KV primary) so the
+/// clock decomposition is comparable across them.
+class WindowSampler {
+ public:
+  void mark_measured_start() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (sampled_) return;
+    start_sample_ = sample_thermal();
+    clocks_.start();  // samples until finish(), i.e. across the measured window
+    sampled_ = true;
+  }
+
+  bool sampled() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return sampled_;
+  }
+
+  ThermalSample start_sample() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return start_sample_;
+  }
+
+  ClockSampler::Stats finish() { return clocks_.stop(); }
+
+ private:
+  mutable std::mutex mutex_;
+  ThermalSample start_sample_;
+  ClockSampler clocks_;
+  bool sampled_ = false;
+};
+
+/// Records what the sampler saw into a contention block (sampled data only).
+void apply_window(ContentionInfo& info, const ThermalSample& start,
+                  const ClockSampler::Stats& clocks) {
+  info.thermal_measured_start = start;
+  info.clock_samples = clocks.samples;
+  info.cpu_freq_measured_mean_mhz = clocks.cpu_freq_mean_mhz;
+  info.cpu_freq_measured_min_mhz = clocks.cpu_freq_min_mhz;
+  info.cpu_freq_measured_max_mhz = clocks.cpu_freq_max_mhz;
+  info.has_gpu_clock_samples = clocks.has_gpu;
+  info.gpu_sclk_measured_mean_mhz = clocks.gpu_sclk_mean_mhz;
+  info.gpu_sclk_measured_min_mhz = clocks.gpu_sclk_min_mhz;
+  info.gpu_sclk_measured_max_mhz = clocks.gpu_sclk_max_mhz;
+}
+
+/// Which metric represents a stream in the ratio computation.
+struct StreamMetric {
+  Backend backend = Backend::Cpu;
+  std::string metric;
+  bool is_latency = false;
+};
+
+/// Which two streams a contention report compares, how they are labelled, and (in KV
+/// mode) which operation the primary stream ran.
+struct ReportShape {
+  StreamMetric primary;
+  StreamMetric secondary;
+  std::string primary_label;    // "cpu" | "cpu-kv:scan" | "gpu-kv:gather"
+  std::string secondary_label;  // "gpu" | "cpu"
+  std::string kv_op;            // empty for the generic CPU-vs-GPU mode
+};
+
+const StreamMetric& metric_for_backend(const ReportShape& shape, Backend backend) {
+  return (shape.primary.backend == backend) ? shape.primary : shape.secondary;
+}
+
+
+
 /// Runs CPU and GPU at the same time and merges both streams into one experiment.
 RunOutcome run_concurrent_once(const Config& cpu_cfg, const Config& gpu_cfg,
                                const HardwareSnapshot& hw, const ContentionInfo& info,
@@ -289,26 +406,16 @@ RunOutcome run_concurrent_once(const Config& cpu_cfg, const Config& gpu_cfg,
   StartGate measured_gate(2);
   // Sample thermal/clock state at the exact instant the measured window opens: this is
   // what distinguishes "the stream was slower" from "the stream ran at a lower clock".
-  std::mutex measured_sample_mutex;
-  bool measured_sampled = false;
-  ThermalSample measured_start_sample;
-  ClockSampler clock_sampler;
-  auto sample_at_measured_start = [&] {
-    const std::lock_guard<std::mutex> lock(measured_sample_mutex);
-    if (measured_sampled) return;
-    measured_start_sample = sample_thermal();
-    clock_sampler.start();  // samples until stop() below, i.e. across the measured window
-    measured_sampled = true;
-  };
+  WindowSampler sampler;
   std::function<void()> cpu_warmup_gate = [&warmup_gate] { warmup_gate.arrive_and_wait(); };
   std::function<void()> gpu_warmup_gate = [&warmup_gate] { warmup_gate.arrive_and_wait(); };
   std::function<void()> cpu_measured_gate = [&] {
     measured_gate.arrive_and_wait();
-    sample_at_measured_start();
+    sampler.mark_measured_start();
   };
   std::function<void()> gpu_measured_gate = [&] {
     measured_gate.arrive_and_wait();
-    sample_at_measured_start();
+    sampler.mark_measured_start();
   };
 
   std::vector<std::string> cpu_notes;
@@ -363,17 +470,10 @@ RunOutcome run_concurrent_once(const Config& cpu_cfg, const Config& gpu_cfg,
   }
   cpu_thread.join();
 
-  outcome.contention.thermal_measured_start = measured_start_sample;
+  outcome.contention.thermal_measured_start = sampler.start_sample();
   outcome.contention.thermal_after = sample_thermal();
-  const ClockSampler::Stats clocks = clock_sampler.stop();
-  outcome.contention.clock_samples = clocks.samples;
-  outcome.contention.cpu_freq_measured_mean_mhz = clocks.cpu_freq_mean_mhz;
-  outcome.contention.cpu_freq_measured_min_mhz = clocks.cpu_freq_min_mhz;
-  outcome.contention.cpu_freq_measured_max_mhz = clocks.cpu_freq_max_mhz;
-  outcome.contention.has_gpu_clock_samples = clocks.has_gpu;
-  outcome.contention.gpu_sclk_measured_mean_mhz = clocks.gpu_sclk_mean_mhz;
-  outcome.contention.gpu_sclk_measured_min_mhz = clocks.gpu_sclk_min_mhz;
-  outcome.contention.gpu_sclk_measured_max_mhz = clocks.gpu_sclk_max_mhz;
+  const ClockSampler::Stats clocks = sampler.finish();
+  apply_window(outcome.contention, sampler.start_sample(), clocks);
   outcome.contention.run_energy_joules =
       energy_delta_joules(outcome.contention.thermal_before, outcome.contention.thermal_after);
   if (!cpu_pin_report.requested.empty() || cpu_pin_report.policy != "none") {
@@ -420,6 +520,68 @@ RunOutcome run_concurrent_once(const Config& cpu_cfg, const Config& gpu_cfg,
   return outcome;
 }
 
+/// Creates (or clears, with --force) the directory of one condition.
+fs::path ensure_output_dir(const ContentionPlan& plan, const std::string& experiment_id) {
+  const fs::path dir = fs::path(plan.out_dir) / experiment_id;
+  std::error_code ec;
+  if (fs::exists(dir, ec) && !plan.force) {
+    throw Error(ErrorCode::Config, "output directory already exists: " + dir.string() +
+                                       " (use --force to replace it)");
+  }
+  if (fs::exists(dir, ec)) fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  if (ec) throw Error(ErrorCode::Config, "cannot create " + dir.string() + ": " + ec.message());
+  return dir;
+}
+
+/// Runs one single-stream condition (a baseline, with or without a partner present) and
+/// records where its measured window opened. The same code path serves the CPU baseline,
+/// the GPU baseline and the KV primary-only condition.
+ConditionResult run_single_stream_condition(const ContentionPlan& plan, const Config& cfg_in,
+                                            const ContentionInfo& info,
+                                            const std::string& experiment_id) {
+  Config cfg = cfg_in;
+  cfg.experiment_id = experiment_id;
+  cfg.force = plan.force;
+  cfg.out_dir = plan.out_dir;
+  // A single-stream gate still samples the state at the start of the measured window, so
+  // baselines and the concurrent condition are observed identically.
+  StartGate gate(1);
+  WindowSampler sampler;
+  std::function<void()> hook = [&] {
+    gate.arrive_and_wait();
+    sampler.mark_measured_start();
+  };
+  ConditionResult result;
+  result.mode = info.mode;
+  result.set_index = info.set_index;
+  result.order_index = info.order_index;
+  result.experiment_id = experiment_id;
+  internal::run_one(cfg, &result.outcome, &info, &experiment_id, &hook);
+  const ClockSampler::Stats clocks = sampler.finish();
+  apply_window(result.outcome.contention, sampler.start_sample(), clocks);
+  fill_condition_from_outcome(result);
+  internal::print_summary(cfg, result.outcome,
+                          (fs::path(plan.out_dir) / experiment_id).string());
+  return result;
+}
+
+/// Per-backend statistics of a condition. Both maps are filled (empty when a backend did
+/// not take part), so a condition's role never changes how it is summarised.
+void summarize_condition(ConditionResult& result) {
+  result.cpu_stats = summarize_measured(result.outcome, Backend::Cpu);
+  result.gpu_stats = summarize_measured(result.outcome, Backend::Vulkan);
+}
+
+int write_contention_report(const ContentionPlan& plan, const std::string& scenario,
+                            const std::vector<ConditionResult>& results,
+                            const std::vector<std::vector<std::string>>& orders,
+                            const GpuProbe& probe, const ReportShape& shape,
+                            const kv::Spec* kv_spec, const std::string& kv_profile);
+
+int run_kv_contention(const ContentionPlan& plan, const HardwareSnapshot& hw,
+                      const GpuProbe& probe);
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -449,6 +611,8 @@ int run_contention(const ContentionPlan& plan_in) {
                  "skipped rather than measured with an unverified path.\n",
                  probe.reason.c_str());
   }
+
+  if (plan.kv.enabled) return run_kv_contention(plan, hw, probe);
 
   std::vector<std::string> modes{"cpu_only"};
   if (gpu_ok) {
@@ -510,93 +674,45 @@ int run_contention(const ContentionPlan& plan_in) {
       if (mode == "concurrent") {
         result.outcome = run_concurrent_once(plan.cpu, plan.gpu, hw, info, experiment_id,
                                              &result.sync_measured_skew_us);
-        const fs::path dir = fs::path(plan.out_dir) / experiment_id;
-        std::error_code ec;
-        if (fs::exists(dir, ec) && !plan.force) {
-          throw Error(ErrorCode::Config, "output directory already exists: " + dir.string() +
-                                             " (use --force to replace it)");
-        }
-        if (fs::exists(dir, ec)) fs::remove_all(dir, ec);
-        fs::create_directories(dir, ec);
-        if (ec) throw Error(ErrorCode::Config, "cannot create " + dir.string() + ": " + ec.message());
-        result.thermal_before = result.outcome.contention.thermal_before;
-        result.thermal_measured_start = result.outcome.contention.thermal_measured_start;
-        result.thermal_after = result.outcome.contention.thermal_after;
-        result.run_energy_joules = result.outcome.contention.run_energy_joules;
-        result.wall_seconds = result.outcome.wall_seconds;
-        result.sync_warmup_wait_us = result.outcome.contention.sync_warmup_wait_us;
-        result.sync_measured_skew_us = result.outcome.contention.sync_measured_skew_us;
-        result.clocks.samples = result.outcome.contention.clock_samples;
-        result.clocks.cpu_freq_mean_mhz = result.outcome.contention.cpu_freq_measured_mean_mhz;
-        result.clocks.cpu_freq_min_mhz = result.outcome.contention.cpu_freq_measured_min_mhz;
-        result.clocks.cpu_freq_max_mhz = result.outcome.contention.cpu_freq_measured_max_mhz;
-        result.clocks.has_gpu = result.outcome.contention.has_gpu_clock_samples;
-        result.clocks.gpu_sclk_mean_mhz = result.outcome.contention.gpu_sclk_measured_mean_mhz;
-        result.clocks.gpu_sclk_min_mhz = result.outcome.contention.gpu_sclk_measured_min_mhz;
-        result.clocks.gpu_sclk_max_mhz = result.outcome.contention.gpu_sclk_measured_max_mhz;
+        const fs::path dir = ensure_output_dir(plan, experiment_id);
         write_results(dir.string(), plan.cpu, hw, result.outcome);
         internal::print_summary(plan.cpu, result.outcome, dir.string());
+        fill_condition_from_outcome(result);
       } else {
-        Config cfg = (mode == "cpu_only") ? plan.cpu : plan.gpu;
-        cfg.experiment_id = experiment_id;
-        cfg.force = plan.force;
-        cfg.out_dir = plan.out_dir;
-        // A single-stream gate still samples the state at the start of the measured
-        // window, so baselines and the concurrent condition are observed identically.
-        StartGate baseline_gate(1);
-        ThermalSample baseline_sample;
-        ClockSampler baseline_clocks;
-        bool baseline_sampled = false;
-        std::function<void()> baseline_hook = [&] {
-          baseline_gate.arrive_and_wait();
-          if (!baseline_sampled) {
-            baseline_sample = sample_thermal();
-            baseline_clocks.start();
-            baseline_sampled = true;
-          }
-        };
-        RunOutcome outcome;
-        internal::run_one(cfg, &outcome, &info, &experiment_id, &baseline_hook);
-        const ClockSampler::Stats clocks = baseline_clocks.stop();
-        outcome.contention.clock_samples = clocks.samples;
-        outcome.contention.cpu_freq_measured_mean_mhz = clocks.cpu_freq_mean_mhz;
-        outcome.contention.cpu_freq_measured_min_mhz = clocks.cpu_freq_min_mhz;
-        outcome.contention.cpu_freq_measured_max_mhz = clocks.cpu_freq_max_mhz;
-        outcome.contention.has_gpu_clock_samples = clocks.has_gpu;
-        outcome.contention.gpu_sclk_measured_mean_mhz = clocks.gpu_sclk_mean_mhz;
-        outcome.contention.gpu_sclk_measured_min_mhz = clocks.gpu_sclk_min_mhz;
-        outcome.contention.gpu_sclk_measured_max_mhz = clocks.gpu_sclk_max_mhz;
-        result.outcome = std::move(outcome);
-        result.thermal_before = result.outcome.contention.thermal_before;
-        result.thermal_measured_start = baseline_sampled ? baseline_sample
-                                                        : result.outcome.contention.thermal_measured_start;
-        result.thermal_after = result.outcome.contention.thermal_after;
-        result.run_energy_joules = result.outcome.contention.run_energy_joules;
-        result.wall_seconds = result.outcome.wall_seconds;
-        result.sync_warmup_wait_us = result.outcome.contention.sync_warmup_wait_us;
-        result.sync_measured_skew_us = result.outcome.contention.sync_measured_skew_us;
-        result.clocks.samples = result.outcome.contention.clock_samples;
-        result.clocks.cpu_freq_mean_mhz = result.outcome.contention.cpu_freq_measured_mean_mhz;
-        result.clocks.cpu_freq_min_mhz = result.outcome.contention.cpu_freq_measured_min_mhz;
-        result.clocks.cpu_freq_max_mhz = result.outcome.contention.cpu_freq_measured_max_mhz;
-        result.clocks.has_gpu = result.outcome.contention.has_gpu_clock_samples;
-        result.clocks.gpu_sclk_mean_mhz = result.outcome.contention.gpu_sclk_measured_mean_mhz;
-        result.clocks.gpu_sclk_min_mhz = result.outcome.contention.gpu_sclk_measured_min_mhz;
-        result.clocks.gpu_sclk_max_mhz = result.outcome.contention.gpu_sclk_measured_max_mhz;
+        result = run_single_stream_condition(plan,
+                                             (mode == "cpu_only") ? plan.cpu : plan.gpu, info,
+                                             experiment_id);
       }
 
-      if (mode == "cpu_only") {
-        result.cpu_stats = summarize_measured(result.outcome, Backend::Cpu);
-      } else if (mode == "gpu_only") {
-        result.gpu_stats = summarize_measured(result.outcome, Backend::Vulkan);
-      } else {
-        result.cpu_stats = summarize_measured(result.outcome, Backend::Cpu);
-        result.gpu_stats = summarize_measured(result.outcome, Backend::Vulkan);
-      }
+      summarize_condition(result);
       results.push_back(std::move(result));
     }
   }
 
+  ReportShape shape;
+  shape.primary =
+      StreamMetric{Backend::Cpu, primary_metric(plan.cpu.workload, Backend::Cpu),
+                   plan.cpu.workload == Workload::PointerChase};
+  shape.secondary =
+      StreamMetric{Backend::Vulkan, primary_metric(plan.gpu.workload, Backend::Vulkan), false};
+  shape.primary_label = "cpu";
+  shape.secondary_label = "gpu";
+  return write_contention_report(plan, scenario, results, orders, probe, shape, nullptr, "");
+}
+
+// ---------------------------------------------------------------------------
+// report (shared by the generic and the KV-primary modes)
+// ---------------------------------------------------------------------------
+namespace {
+
+/// Writes contention-ratios.csv, contention.json and the console report. The shape says
+/// which stream is primary and which metric represents it, so the KV-primary mode uses
+/// the same reporting path as the M2 CPU-vs-GPU mode.
+int write_contention_report(const ContentionPlan& plan, const std::string& scenario,
+                            const std::vector<ConditionResult>& results,
+                            const std::vector<std::vector<std::string>>& orders,
+                            const GpuProbe& probe, const ReportShape& shape,
+                            const kv::Spec* kv_spec, const std::string& kv_profile) {
   // ---- derived comparison, per set --------------------------------------
   struct RatioRow {
     int set = 0;
@@ -614,9 +730,20 @@ int run_contention(const ContentionPlan& plan_in) {
     double cpu_clock_expected_slowdown = 0.0;  // 1 / clock_ratio
     double cpu_unexplained_slowdown = 0.0;     // observed / clock-expected
     int clock_samples = 0;
+
+    // Primary/secondary view: identical numbers to the cpu_*/gpu_* columns above, but
+    // keyed by the role the stream played, so a KV operation running on the GPU is not
+    // read as "the gpu baseline" by a consumer that assumes a CPU primary.
+    double primary_baseline = 0.0, primary_concurrent = 0.0, primary_slowdown = 0.0;
+    double secondary_baseline = 0.0, secondary_concurrent = 0.0, secondary_slowdown = 0.0;
+    double primary_clock_ratio = 0.0, primary_clock_expected_slowdown = 0.0,
+           primary_unexplained_slowdown = 0.0;
   };
   std::vector<RatioRow> ratio_rows;
-  const bool cpu_is_latency = (plan.cpu.workload == Workload::PointerChase);
+  const StreamMetric& cpu_metric_spec = metric_for_backend(shape, Backend::Cpu);
+  const StreamMetric& gpu_metric_spec = metric_for_backend(shape, Backend::Vulkan);
+  const bool cpu_is_latency = cpu_metric_spec.is_latency;
+  const bool primary_is_cpu = (shape.primary.backend == Backend::Cpu);
 
   for (int set = 0; set < plan.sets; ++set) {
     const ConditionResult* cpu_base = nullptr;
@@ -624,9 +751,15 @@ int run_contention(const ContentionPlan& plan_in) {
     const ConditionResult* conc = nullptr;
     for (const auto& r : results) {
       if (r.set_index != set) continue;
-      if (r.mode == "cpu_only") cpu_base = &r;
-      if (r.mode == "gpu_only") gpu_base = &r;
-      if (r.mode == "concurrent") conc = &r;
+      if (r.mode == "concurrent") {
+        conc = &r;
+        continue;
+      }
+      // A baseline is identified by the backend it actually measured, not by its mode
+      // name, so `primary_only`/`aggressor_only` (KV mode) and `cpu_only`/`gpu_only`
+      // (M2 mode) are handled by the same rule.
+      if (!r.cpu_stats.by_metric.empty()) cpu_base = &r;
+      if (!r.gpu_stats.by_metric.empty()) gpu_base = &r;
     }
     if (conc == nullptr) continue;
 
@@ -637,8 +770,8 @@ int run_contention(const ContentionPlan& plan_in) {
       return (it == stats.by_metric.end()) ? 0.0 : it->second.median;
     };
 
-    const char* cpu_metric = primary_metric(plan.cpu.workload, Backend::Cpu);
-    const char* gpu_metric = primary_metric(plan.gpu.workload, Backend::Vulkan);
+    const char* cpu_metric = cpu_metric_spec.metric.c_str();
+    const char* gpu_metric = gpu_metric_spec.metric.c_str();
 
     RatioRow row;
     row.set = set;
@@ -667,12 +800,34 @@ int run_contention(const ContentionPlan& plan_in) {
     // scale linearly with frequency, so this bounds the explanation rather than
     // modelling it (docs/contention_methodology.md).
     if (row.cpu_freq_baseline_mhz > 0.0 && row.cpu_freq_concurrent_mhz > 0.0) {
-      row.cpu_clock_ratio = row.cpu_freq_concurrent_mhz / row.cpu_freq_baseline_mhz;
-      row.cpu_clock_expected_slowdown = 1.0 / row.cpu_clock_ratio;
-      if (row.cpu_clock_expected_slowdown > 0.0) {
-        row.cpu_unexplained_slowdown = row.ratios.cpu_slowdown / row.cpu_clock_expected_slowdown;
-      }
+      const ClockDecomposition clock = decompose_slowdown(
+          row.ratios.cpu_slowdown, row.cpu_freq_baseline_mhz, row.cpu_freq_concurrent_mhz);
+      row.cpu_clock_ratio = clock.clock_ratio;
+      row.cpu_clock_expected_slowdown = clock.expected_slowdown;
+      row.cpu_unexplained_slowdown = clock.unexplained_slowdown;
     }
+
+    // Primary/secondary view (identical numbers, keyed by role).
+    row.primary_baseline = primary_is_cpu ? row.ratios.cpu_baseline : row.ratios.gpu_baseline;
+    row.primary_concurrent =
+        primary_is_cpu ? row.ratios.cpu_concurrent : row.ratios.gpu_concurrent;
+    row.primary_slowdown = primary_is_cpu ? row.ratios.cpu_slowdown : row.ratios.gpu_slowdown;
+    row.secondary_baseline = primary_is_cpu ? row.ratios.gpu_baseline : row.ratios.cpu_baseline;
+    row.secondary_concurrent =
+        primary_is_cpu ? row.ratios.gpu_concurrent : row.ratios.cpu_concurrent;
+    row.secondary_slowdown = primary_is_cpu ? row.ratios.gpu_slowdown : row.ratios.cpu_slowdown;
+    // The decomposition follows the primary stream's own clock: the CPU policy frequency
+    // for a CPU primary, the iGPU sclk for a GPU primary (a weaker link, since sclk is a
+    // clock and not a throughput - recorded as such in contention.json).
+    const double p_base_mhz =
+        primary_is_cpu ? row.cpu_freq_baseline_mhz : row.gpu_sclk_baseline_mhz;
+    const double p_conc_mhz =
+        primary_is_cpu ? row.cpu_freq_concurrent_mhz : row.gpu_sclk_concurrent_mhz;
+    const ClockDecomposition primary_clock =
+        decompose_slowdown(row.primary_slowdown, p_base_mhz, p_conc_mhz);
+    row.primary_clock_ratio = primary_clock.clock_ratio;
+    row.primary_clock_expected_slowdown = primary_clock.expected_slowdown;
+    row.primary_unexplained_slowdown = primary_clock.unexplained_slowdown;
     ratio_rows.push_back(row);
   }
 
@@ -690,14 +845,14 @@ int run_contention(const ContentionPlan& plan_in) {
            "stdev,cv,min,max,wall_seconds,run_energy_joules,cpu_temp_c,gpu_temp_c,"
            "cpu_freq_mhz,gpu_sclk_mhz,warmup_wait_us,measured_skew_us,"
            "cpu_freq_at_start_mhz,gpu_sclk_at_start_mhz\n";
-    for (auto& r : results) {
-      StreamSummaries* streams[2] = {&r.cpu_stats, &r.gpu_stats};
+    for (const auto& r : results) {
+      const StreamSummaries* streams[2] = {&r.cpu_stats, &r.gpu_stats};
       const char* names[2] = {"cpu", "gpu"};
       for (int i = 0; i < 2; ++i) {
         for (const auto& [metric, s] : streams[i]->by_metric) {
           out << scenario << ',' << r.set_index << ',' << r.order_index << ',' << r.mode << ','
               << r.experiment_id << ',' << names[i] << ',' << metric << ','
-              << streams[i]->unit_of[metric] << ',' << s.n << ',' << s.median << ',' << s.mean
+              << streams[i]->unit_of.at(metric) << ',' << s.n << ',' << s.median << ',' << s.mean
               << ',' << s.stdev << ',' << s.cv << ',' << s.min << ',' << s.max << ','
               << r.wall_seconds << ',' << r.run_energy_joules << ','
               << (r.thermal_before.has_cpu_temp ? r.thermal_before.cpu_temp_c : -1.0) << ','
@@ -724,7 +879,11 @@ int run_contention(const ContentionPlan& plan_in) {
            "gpu_baseline,gpu_concurrent,gpu_slowdown,combined_effective,interference_ratio,"
            "energy_baseline_joules,energy_concurrent_joules,cpu_freq_baseline_mhz,"
            "cpu_freq_concurrent_mhz,cpu_clock_ratio,cpu_clock_expected_slowdown,"
-           "cpu_unexplained_slowdown,clock_samples\n";
+           "cpu_unexplained_slowdown,clock_samples,"
+           "primary_stream,secondary_stream,primary_metric,secondary_metric,primary_baseline,"
+           "primary_concurrent,primary_slowdown,secondary_baseline,secondary_concurrent,"
+           "secondary_slowdown,primary_clock_ratio,clock_expected_slowdown,"
+           "unexplained_slowdown\n";
     for (const auto& r : ratio_rows) {
       out << r.scenario << ',' << r.set << ',' << (cpu_is_latency ? 1 : 0) << ','
           << r.ratios.cpu_baseline << ',' << r.ratios.cpu_concurrent << ','
@@ -734,7 +893,13 @@ int run_contention(const ContentionPlan& plan_in) {
           << r.cpu_gpu_baseline_energy << ',' << r.combined_energy << ','
           << r.cpu_freq_baseline_mhz << ',' << r.cpu_freq_concurrent_mhz << ','
           << r.cpu_clock_ratio << ',' << r.cpu_clock_expected_slowdown << ','
-          << r.cpu_unexplained_slowdown << ',' << r.clock_samples << '\n';
+          << r.cpu_unexplained_slowdown << ',' << r.clock_samples << ','
+          << shape.primary_label << ',' << shape.secondary_label << ',' << shape.primary.metric
+          << ',' << shape.secondary.metric << ',' << r.primary_baseline << ','
+          << r.primary_concurrent << ',' << r.primary_slowdown << ',' << r.secondary_baseline
+          << ',' << r.secondary_concurrent << ',' << r.secondary_slowdown << ','
+          << r.primary_clock_ratio << ',' << r.primary_clock_expected_slowdown << ','
+          << r.primary_unexplained_slowdown << '\n';
     }
   }
 
@@ -746,7 +911,7 @@ int run_contention(const ContentionPlan& plan_in) {
     j.begin_object();
     j.begin_object("schema");
     j.field_str("name", "uma-membench/contention");
-    j.field_str("version", "1.0");
+    j.field_str("version", "1.1");
     j.field_str("generator", "uma-bench");
     j.end_object();
 
@@ -794,6 +959,53 @@ int run_contention(const ContentionPlan& plan_in) {
     j.field_bool("device_local_host_visible", probe.device_local_host_visible);
     j.field_str("reason", probe.reason);
     j.end_object();
+
+    j.begin_object("stream_roles");
+    j.field_str("primary", shape.primary_label);
+    j.field_str("secondary", shape.secondary_label);
+    j.field_str("primary_metric", shape.primary.metric);
+    j.field_bool("primary_metric_is_latency", shape.primary.is_latency);
+    j.field_str("secondary_metric", shape.secondary.metric);
+    j.field_bool("secondary_metric_is_latency", shape.secondary.is_latency);
+    j.field_str("role", shape.kv_op.empty() ? "memory-workload" : "kv-operation");
+    j.end_object();
+
+    if (kv_spec != nullptr) {
+      // Recorded from the spec that ran and from the first condition that carried a KV
+      // block, so the numbers here are observed, not re-derived from flags.
+      const KvInfo* observed = nullptr;
+      for (const auto& r : results) {
+        if (r.outcome.has_kv) {
+          observed = &r.outcome.kv;
+          break;
+        }
+      }
+      j.begin_object("kv_primary");
+      j.field_str("op", cli_name(kv_spec->op));
+      j.field_str("backend", std::string(to_string(kv_spec->backend)));
+      j.field_str("profile", kv_profile);
+      j.field_str("dtype", observed != nullptr ? observed->dtype
+                                              : std::string(to_string(kv_spec->geometry.dtype)));
+      j.field_str("access", observed != nullptr ? observed->access
+                                               : std::string(to_string(kv_spec->access)));
+      j.field_str("fp16_conv", observed != nullptr
+                                    ? observed->fp16_conv
+                                    : std::string(to_string(kv_spec->fp16_conv)));
+      j.field_str("gpu_memory", std::string(to_string(kv_spec->gpu_memory)));
+      j.field_int("vulkan_device_index", kv_spec->vulkan_device_index);
+      j.field_uint("tokens", observed != nullptr ? observed->tokens : kv_spec->geometry.tokens);
+      j.field_uint("blocks", observed != nullptr ? observed->blocks
+                                                 : kv_spec->geometry.blocks());
+      j.field_uint("pool_bytes",
+                   observed != nullptr ? observed->pool_bytes : kv_spec->geometry.pool_bytes());
+      j.field_uint("selected_blocks", observed != nullptr ? observed->selected_blocks : 0);
+      j.field_num("selectivity",
+                  observed != nullptr ? observed->selection_ratio : kv_spec->selection_ratio);
+      j.field_str("reference_verification",
+                  "every KV pass is compared against the single-threaded CPU reference; a "
+                  "mismatch aborts before metadata.json is written (exit code 5)");
+      j.end_object();
+    }
 
     j.begin_array("conditions");
     for (const auto& r : results) {
@@ -847,6 +1059,19 @@ int run_contention(const ContentionPlan& plan_in) {
       j.field_num("interference_ratio", r.ratios.interference_ratio);
       j.field_num("energy_baseline_joules", r.cpu_gpu_baseline_energy);
       j.field_num("energy_concurrent_joules", r.combined_energy);
+      j.begin_object("roles");
+      j.field_str("stream", shape.primary_label);
+      j.field_str("secondary_stream", shape.secondary_label);
+      j.field_str("metric", shape.primary.metric);
+      j.field_bool("metric_is_latency", shape.primary.is_latency);
+      j.field_num("baseline", r.primary_baseline);
+      j.field_num("concurrent", r.primary_concurrent);
+      j.field_num("slowdown", r.primary_slowdown);
+      j.field_str("secondary_metric", shape.secondary.metric);
+      j.field_num("secondary_baseline", r.secondary_baseline);
+      j.field_num("secondary_concurrent", r.secondary_concurrent);
+      j.field_num("secondary_slowdown", r.secondary_slowdown);
+      j.end_object();
       j.begin_object("clock_accounting");
       j.field_str("method", "first-order: expected slowdown = baseline_freq / concurrent_freq; "
                             "unexplained = observed / expected. Not a model.");
@@ -857,6 +1082,9 @@ int run_contention(const ContentionPlan& plan_in) {
       j.field_num("cpu_unexplained_slowdown", r.cpu_unexplained_slowdown);
       j.field_num("gpu_sclk_baseline_mhz", r.gpu_sclk_baseline_mhz);
       j.field_num("gpu_sclk_concurrent_mhz", r.gpu_sclk_concurrent_mhz);
+      j.field_num("primary_clock_ratio", r.primary_clock_ratio);
+      j.field_num("clock_expected_slowdown", r.primary_clock_expected_slowdown);
+      j.field_num("unexplained_slowdown", r.primary_unexplained_slowdown);
       j.end_object();
       j.end_object();
     }
@@ -882,15 +1110,26 @@ int run_contention(const ContentionPlan& plan_in) {
   }
 
   // ---- console report ----------------------------------------------------
-  std::printf("\n=== contention report: %s\n", scenario.c_str());
-  std::printf("%-4s %-9s %12s %12s %10s %12s %12s %10s %12s %s\n", "set", "metric", "cpu_base",
-              "cpu_conc", "cpu_slow", "gpu_base", "gpu_conc", "gpu_slow", "combined", "interf");
+  std::printf("\n=== contention report: %s (primary: %s, secondary: %s)\n", scenario.c_str(),
+              shape.primary_label.c_str(), shape.secondary_label.c_str());
+  std::printf("%-4s %-9s %12s %12s %10s %12s %12s %10s %12s %s\n", "set", "metric",
+              "cpu_base", "cpu_conc", "cpu_slow", "gpu_base", "gpu_conc", "gpu_slow",
+              "combined", "interf");
   for (const auto& r : ratio_rows) {
     std::printf("%-4d %-9s %12.4f %12.4f %10.3f %12.4f %12.4f %10.3f %12.4f %8.3f\n", r.set,
-                r.ratios.cpu_metric_is_latency ? "latency_ns" : "GB/s", r.ratios.cpu_baseline,
+                r.ratios.cpu_metric_is_latency ? "latency" : "GB/s", r.ratios.cpu_baseline,
                 r.ratios.cpu_concurrent, r.ratios.cpu_slowdown, r.ratios.gpu_baseline,
                 r.ratios.gpu_concurrent, r.ratios.gpu_slowdown, r.ratios.combined_effective,
                 r.ratios.interference_ratio);
+  }
+  std::printf("\n%-4s %10s %10s %10s %10s %12s %12s %12s\n", "set", "primary_base",
+              "primary_conc", "primary_slow", "2ry_slow", "clock_ratio", "clock_expect",
+              "unexplained");
+  for (const auto& r : ratio_rows) {
+    std::printf("%-4d %10.4f %10.4f %10.3f %10.3f %12.3f %12.3f %12.3f\n", r.set,
+                r.primary_baseline, r.primary_concurrent, r.primary_slowdown,
+                r.secondary_slowdown, r.primary_clock_ratio, r.primary_clock_expected_slowdown,
+                r.primary_unexplained_slowdown);
   }
   std::printf("\n%-4s %14s %14s %10s %16s %14s\n", "set", "cpu_MHz_base", "cpu_MHz_conc",
               "clock_ratio", "clock_expected_slow", "unexplained");
@@ -901,6 +1140,8 @@ int run_contention(const ContentionPlan& plan_in) {
   }
   std::printf("\ninterpretation:\n");
   std::printf("  clock columns are sampled during the measured window (~2 ms interval);\n");
+  std::printf("  primary/secondary columns are the same numbers as the cpu_*/gpu_* columns, "
+              "keyed by the role each stream played in this run;\n");
   std::printf("  unexplained > 1 means the stream was slower than its own clock ratio "
               "explains, so something else is also acting\n");
   std::printf("  slowdown  >= 1.0 means slower than alone (throughput uses base/conc, latency "
@@ -914,6 +1155,404 @@ int run_contention(const ContentionPlan& plan_in) {
               json_path.string().c_str());
   return 0;
 }
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// KV primary stream (M6)
+// ---------------------------------------------------------------------------
+namespace {
+
+/// Metric that represents the KV operation in a ratio. Top-k is one global ranking, so
+/// latency is the only rate that means anything; every other op is a memory walk.
+StreamMetric kv_primary_metric(const kv::Spec& spec) {
+  if (spec.op == kv::Op::TopKSelection) {
+    return StreamMetric{Backend::Cpu, "latency_us_per_selection", true};
+  }
+  return StreamMetric{spec.backend, "effective_bandwidth_gbps", false};
+}
+
+bool kv_runs_on_cpu(const ContentionPlan& plan) {
+  return plan.kv.spec.backend == Backend::Cpu;
+}
+
+/// The aggressor stream: the GPU when the KV op runs on the CPU, the CPU when it runs on
+/// the GPU. Each Config keeps its M2 meaning ("the stream that runs on this backend").
+const Config& kv_aggressor_config(const ContentionPlan& plan) {
+  return kv_runs_on_cpu(plan) ? plan.gpu : plan.cpu;
+}
+
+std::string kv_stream_label(const ContentionPlan& plan) {
+  return std::string(kv_runs_on_cpu(plan) ? "cpu-kv:" : "gpu-kv:") +
+         std::string(cli_name(plan.kv.spec.op));
+}
+
+double kv_selectivity_of(const kv::Spec& spec) {
+  if (spec.selectivity > 0.0) return spec.selectivity;
+  return static_cast<double>(spec.selected()) /
+         static_cast<double>(std::max<std::uint64_t>(1, spec.geometry.blocks()));
+}
+
+/// Contention block of a KV condition: the M2 fields plus what the primary stream was.
+ContentionInfo kv_info(const ContentionPlan& plan, const std::string& scenario,
+                       const std::string& mode, int set, int order, int streams) {
+  ContentionInfo info = base_info(plan, scenario, mode, set, order, streams);
+  const kv::Spec& spec = plan.kv.spec;
+  if (kv_runs_on_cpu(plan)) {
+    info.cpu_workload = "kv:" + std::string(cli_name(spec.op));
+    info.cpu_threads = spec.threads;
+    info.cpu_working_set_bytes = spec.geometry.pool_bytes();
+    info.cpu_stride_bytes = spec.geometry.block_bytes();
+  } else {
+    info.gpu_workload = "kv:" + std::string(cli_name(spec.op));
+    info.gpu_working_set_bytes = spec.geometry.pool_bytes();
+    info.gpu_stride_bytes = spec.geometry.block_bytes();
+  }
+  info.primary_stream = kv_stream_label(plan);
+  info.secondary_stream = kv_runs_on_cpu(plan) ? "gpu" : "cpu";
+  info.kv_op = std::string(cli_name(spec.op));
+  info.kv_backend = std::string(to_string(spec.backend));
+  info.kv_profile = plan.kv.profile_path;
+  info.kv_tokens = spec.geometry.tokens;
+  info.kv_pool_bytes = spec.geometry.pool_bytes();
+  info.kv_selected_blocks = spec.selected();
+  info.kv_selectivity = kv_selectivity_of(spec);
+  return info;
+}
+
+/// Fills the sampled/measured fields of a KV condition's contention block. The KV driver
+/// samples thermal state itself (the KV pass owns no thermal sampling).
+void finish_kv_contention(ContentionInfo& info, const ThermalSample& before,
+                          const ThermalSample& after, const ThermalSample& start,
+                          const ClockSampler::Stats& clocks, const RunOutcome& outcome) {
+  info.kv_reference_result = outcome.kv.reference_result;
+  info.thermal_before = before;
+  info.thermal_after = after;
+  info.run_energy_joules = energy_delta_joules(before, after);
+  apply_window(info, start, clocks);
+}
+
+/// `primary_only`: the KV operation with no aggressor.
+ConditionResult run_kv_primary_condition(const ContentionPlan& plan, const ContentionInfo& info,
+                                         const std::string& experiment_id,
+                                         const HardwareSnapshot& hw) {
+  StartGate gate(1);
+  WindowSampler sampler;
+  std::function<void()> hook = [&] {
+    gate.arrive_and_wait();
+    sampler.mark_measured_start();
+  };
+  kv::PassGates gates;
+  gates.measured = hook;  // nothing to align before warm-up in a single-stream condition
+
+  const ThermalSample before = sample_thermal();
+  RunOutcome outcome;
+  Config cfg;
+  kv::run_kv_pass(plan.kv.spec, &gates, outcome, cfg);
+  const ThermalSample after = sample_thermal();
+  const ThermalSample start = sampler.start_sample();
+  const ClockSampler::Stats clocks = sampler.finish();
+
+  outcome.experiment_id = experiment_id;
+  outcome.has_contention = true;
+  ContentionInfo filled = info;
+  finish_kv_contention(filled, before, after, start, clocks, outcome);
+  outcome.contention = filled;
+
+  cfg.experiment_id = experiment_id;
+  cfg.out_dir = plan.out_dir;
+  cfg.force = plan.force;
+  const fs::path dir = ensure_output_dir(plan, experiment_id);
+  write_results(dir.string(), cfg, hw, outcome);
+  internal::print_summary(cfg, outcome, dir.string());
+
+  ConditionResult result;
+  result.mode = info.mode;
+  result.set_index = info.set_index;
+  result.order_index = info.order_index;
+  result.experiment_id = experiment_id;
+  result.outcome = std::move(outcome);
+  fill_condition_from_outcome(result);
+  return result;
+}
+
+/// `concurrent`: the KV operation and the aggressor released together by two shared
+/// gates. Returns the merged outcome; `cfg_out` receives the Config the merged
+/// experiment is written under (the KV config, so all conditions of a set agree).
+RunOutcome run_kv_concurrent_once(const ContentionPlan& plan, const HardwareSnapshot& hw,
+                                  const ContentionInfo& info, const std::string& experiment_id,
+                                  double* measured_skew_us, Config* cfg_out) {
+  const bool on_cpu = kv_runs_on_cpu(plan);
+  Config aggressor = kv_aggressor_config(plan);
+  aggressor.backend = on_cpu ? Backend::Vulkan : Backend::Cpu;
+
+  StartGate warmup_gate(2);
+  StartGate measured_gate(2);
+  WindowSampler sampler;
+  std::function<void()> warmup_hook = [&warmup_gate] { warmup_gate.arrive_and_wait(); };
+  std::function<void()> measured_hook = [&] {
+    measured_gate.arrive_and_wait();
+    sampler.mark_measured_start();
+  };
+  kv::PassGates kv_gates{warmup_hook, measured_hook};
+
+  RunOutcome kv_outcome;
+  Config kv_cfg;
+  std::vector<RunRecord> aggressor_rows;
+  std::vector<std::string> aggressor_notes;
+  std::string kv_error;
+  std::string aggressor_error;
+  ErrorCode kv_code = ErrorCode::Runtime;
+
+  const ScopedTimer wall;
+  const ThermalSample before = sample_thermal();
+
+  std::thread kv_thread([&] {
+    try {
+      kv::run_kv_pass(plan.kv.spec, &kv_gates, kv_outcome, kv_cfg);
+    } catch (const Error& e) {
+      // Verification failures keep their code: main() turns ErrorCode::Verification into
+      // exit 5, which is the "fail before write" contract for a KV pass.
+      kv_error = e.what();
+      kv_code = e.code();
+      warmup_gate.abort();
+      measured_gate.abort();
+    } catch (const std::exception& e) {
+      kv_error = e.what();
+      warmup_gate.abort();
+      measured_gate.abort();
+    }
+  });
+
+  try {
+    auto backend = make_backend(aggressor.backend, aggressor);
+    const BackendStatus status = backend->status();
+    if (!status.available) {
+      throw Error(ErrorCode::BackendUnavailable,
+                  std::string("aggressor backend unavailable: ") + status.detail);
+    }
+    std::uint64_t inner = 1;
+    RunSpec spec;
+    spec.cfg = &aggressor;
+    spec.hw = &hw;
+    spec.threads =
+        on_cpu ? 1
+               : aggressor.effective_threads(internal::stoi_or(hw.allowed_cpus, hw.cpu.logical_cpus));
+    spec.notes = &aggressor_notes;
+    spec.inner_passes = &inner;
+    spec.gate_warmup = &warmup_hook;
+    spec.gate_measured = &measured_hook;
+    PinReport aggressor_pin;
+    if (!on_cpu) spec.pin = &aggressor_pin;
+    backend->run(spec, [&aggressor_rows](const RunRecord& r) { aggressor_rows.push_back(r); });
+  } catch (const Error& e) {
+    aggressor_error = e.what();
+    warmup_gate.abort();
+    measured_gate.abort();
+  } catch (const std::exception& e) {
+    aggressor_error = e.what();
+    warmup_gate.abort();
+    measured_gate.abort();
+  }
+  kv_thread.join();
+
+  if (!kv_error.empty()) throw kv_stream_failure(kv_error, kv_code);
+  if (!aggressor_error.empty()) {
+    throw Error(ErrorCode::Runtime, "aggressor stream failed: " + aggressor_error);
+  }
+  if (measured_gate.arrivals() < 2) {
+    throw Error(ErrorCode::Runtime,
+                "only one stream reached the measured-phase gate; refusing to report a "
+                "concurrent result");
+  }
+
+  const ThermalSample after = sample_thermal();
+  const ThermalSample start = sampler.start_sample();
+  const ClockSampler::Stats clocks = sampler.finish();
+  if (measured_skew_us != nullptr) *measured_skew_us = measured_gate.skew_us();
+
+  RunOutcome merged = std::move(kv_outcome);
+  merged.records.insert(merged.records.end(), aggressor_rows.begin(), aggressor_rows.end());
+  std::stable_sort(merged.records.begin(), merged.records.end(),
+                   [](const RunRecord& a, const RunRecord& b) {
+                     if (phase_rank(a.phase) != phase_rank(b.phase)) {
+                       return phase_rank(a.phase) < phase_rank(b.phase);
+                     }
+                     if (a.backend != b.backend) return a.backend == Backend::Cpu;
+                     if (a.run_index != b.run_index) return a.run_index < b.run_index;
+                     return a.thread_id < b.thread_id;
+                   });
+  merged.experiment_id = experiment_id;
+  merged.wall_seconds = wall.elapsed_s();
+  merged.memory_required_bytes += required_memory_bytes(aggressor);
+  merged.backend_detail = "concurrent: " + kv_stream_label(plan) + " + " +
+                          std::string(to_string(aggressor.backend)) + " aggressor";
+  for (const auto& n : aggressor_notes) merged.notes.push_back("aggressor: " + n);
+  merged.notes.emplace_back("concurrent condition: both streams released by a shared gate "
+                            "before their first measured repetition");
+  merged.notes.emplace_back("primary stream is the KV operation (" + kv_stream_label(plan) +
+                            "); the other stream is a sustained background aggressor");
+  merged.notes.emplace_back("the KV stream's prepare/finalize rows (allocation, reference "
+                            "run, verification) are kept and tagged with its backend");
+
+  merged.has_contention = true;
+  ContentionInfo filled = info;
+  finish_kv_contention(filled, before, after, start, clocks, merged);
+  filled.sync_warmup_wait_us = warmup_gate.skew_us();
+  filled.sync_measured_skew_us = measured_gate.skew_us();
+  merged.contention = filled;
+
+  if (cfg_out != nullptr) {
+    *cfg_out = kv_cfg;
+    cfg_out->experiment_id = experiment_id;
+    cfg_out->out_dir = plan.out_dir;
+    cfg_out->force = plan.force;
+  }
+  return merged;
+}
+
+int run_kv_contention(const ContentionPlan& plan_in, const HardwareSnapshot& hw,
+                      const GpuProbe& probe) {
+  ContentionPlan plan = plan_in;
+  const std::string scenario = scenario_label(plan);
+  const bool on_cpu = kv_runs_on_cpu(plan);
+  const bool gpu_available = probe.device_found && probe.device_local_host_visible;
+  if (!on_cpu && !gpu_available) {
+    throw Error(ErrorCode::BackendUnavailable,
+                "kv contention: the KV operation was requested on the GPU but no usable "
+                "device was found (" + probe.reason + ")");
+  }
+  const bool aggressor_available = on_cpu ? (plan.include_gpu && gpu_available) : true;
+  const Config& aggressor = kv_aggressor_config(plan);
+
+  // One physical pool: both streams' requirements are checked together against the
+  // stricter configured budget and the 75 % availability rule.
+  const std::uint64_t kv_bytes = plan.kv.spec.required_bytes();
+  const std::uint64_t aggressor_bytes = required_memory_bytes(aggressor);
+  const std::uint64_t needed = kv_bytes + (aggressor_available ? aggressor_bytes : 0);
+  const std::uint64_t budget = std::min(plan.kv.spec.max_size_bytes, plan.cpu.max_size_bytes);
+  if (needed > budget) {
+    throw Error(ErrorCode::Config,
+                "kv contention: the KV stream needs " + human_bytes(kv_bytes) +
+                    " and the aggressor " + human_bytes(aggressor_bytes) +
+                    ", above the configured memory budget of " + human_bytes(budget));
+  }
+  if (hw.memory.available_bytes != 0) {
+    const auto limit = static_cast<std::uint64_t>(
+        static_cast<double>(hw.memory.available_bytes) * kAvailableMemoryFraction);
+    if (needed > limit) {
+      throw Error(ErrorCode::Config,
+                  "kv contention: both streams need " + human_bytes(needed) + " but only " +
+                      human_bytes(hw.memory.available_bytes) + " is available (limit " +
+                      human_bytes(limit) + "); reduce tokens, selectivity or the aggressor size");
+    }
+  }
+
+  std::vector<std::string> modes{"primary_only"};
+  if (aggressor_available) {
+    modes.push_back("aggressor_only");
+    modes.push_back("concurrent");
+  }
+
+  const kv::Spec& spec = plan.kv.spec;
+  std::printf("contention scenario : %s\n", scenario.c_str());
+  std::printf("kv primary stream   : op %s on %s, %s pool, %llu of %llu blocks selected\n",
+              std::string(cli_name(spec.op)).c_str(),
+              on_cpu ? "cpu" : "gpu", human_bytes(spec.geometry.pool_bytes()).c_str(),
+              static_cast<unsigned long long>(spec.selected()),
+              static_cast<unsigned long long>(spec.geometry.blocks()));
+  std::printf("aggressor stream    : %s on %s, %s, threads %d\n",
+              std::string(cli_name(aggressor.workload)).c_str(),
+              on_cpu ? "gpu" : "cpu", human_bytes(aggressor.working_set_bytes).c_str(),
+              on_cpu ? 1 : aggressor.threads);
+  std::printf("profile             : %s\n",
+              plan.kv.profile_path.empty() ? "<flags>" : plan.kv.profile_path.c_str());
+  std::printf("conditions          : ");
+  for (const auto& m : modes) std::printf("%s ", m.c_str());
+  std::printf("| sets %d | cooldown %d ms | order %s (seed %llu)\n", plan.sets,
+              plan.cooldown_ms, plan.randomize_order ? "randomised" : "fixed",
+              static_cast<unsigned long long>(plan.order_seed));
+  if (!aggressor_available) {
+    std::fprintf(stderr,
+                 "note: no GPU available for the background aggressor (%s); running the KV "
+                 "primary stream alone. No aggressor or concurrent condition is recorded, "
+                 "because none was measured.\n",
+                 probe.reason.c_str());
+  }
+
+  std::vector<ConditionResult> results;
+  std::vector<std::vector<std::string>> orders;
+
+  for (int set = 0; set < plan.sets; ++set) {
+    const std::vector<std::string> order =
+        contention_order(modes, plan.randomize_order, plan.order_seed, set);
+    orders.push_back(order);
+
+    for (std::size_t idx = 0; idx < order.size(); ++idx) {
+      const std::string& mode = order[idx];
+      if (!results.empty()) sleep_ms(plan.cooldown_ms);
+
+      const std::string experiment_id =
+          internal::sanitize(scenario + "-" + mode + "-set" + std::to_string(set));
+      ContentionInfo info = kv_info(plan, scenario, mode, set, static_cast<int>(idx),
+                                    mode == "concurrent" ? 2 : 1);
+      for (const auto& prev : results) {
+        if (prev.set_index != set) continue;
+        if (prev.mode == "primary_only") {
+          if (on_cpu) {
+            info.cpu_baseline_id = prev.experiment_id;
+          } else {
+            info.gpu_baseline_id = prev.experiment_id;
+          }
+        } else if (prev.mode == "aggressor_only") {
+          if (on_cpu) {
+            info.gpu_baseline_id = prev.experiment_id;
+          } else {
+            info.cpu_baseline_id = prev.experiment_id;
+          }
+        }
+      }
+      std::printf("\n--- set %d, order %zu: %s (%s)\n", set, idx, mode.c_str(),
+                  experiment_id.c_str());
+
+      ConditionResult result;
+      result.mode = mode;
+      result.set_index = set;
+      result.order_index = static_cast<int>(idx);
+      result.experiment_id = experiment_id;
+
+      if (mode == "primary_only") {
+        result = run_kv_primary_condition(plan, info, experiment_id, hw);
+      } else if (mode == "aggressor_only") {
+        result = run_single_stream_condition(plan, aggressor, info, experiment_id);
+      } else {
+        Config write_cfg;
+        result.outcome = run_kv_concurrent_once(plan, hw, info, experiment_id,
+                                                &result.sync_measured_skew_us, &write_cfg);
+        const fs::path dir = ensure_output_dir(plan, experiment_id);
+        write_results(dir.string(), write_cfg, hw, result.outcome);
+        internal::print_summary(write_cfg, result.outcome, dir.string());
+        fill_condition_from_outcome(result);
+      }
+
+      summarize_condition(result);
+      results.push_back(std::move(result));
+    }
+  }
+
+  ReportShape shape;
+  shape.primary = kv_primary_metric(spec);
+  shape.secondary = StreamMetric{aggressor.backend,
+                                 primary_metric(aggressor.workload, aggressor.backend),
+                                 aggressor.workload == Workload::PointerChase};
+  shape.primary_label = kv_stream_label(plan);
+  shape.secondary_label = on_cpu ? "gpu" : "cpu";
+  shape.kv_op = std::string(cli_name(spec.op));
+  return write_contention_report(plan, scenario, results, orders, probe, shape, &spec,
+                                 plan.kv.profile_path);
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // config file
@@ -999,12 +1638,74 @@ void apply_contention_kv(ContentionPlan& plan, const std::string& key,
     plan.out_dir = value;
   } else if (k == "force") {
     plan.force = to_bool(value);
+  } else if (k == "kv_op") {
+    if (!kv::parse_op(lower(value), plan.kv.spec.op)) {
+      throw Error(ErrorCode::Config,
+                  "kv_op expects scan|scoring|topk|gather|compact|quant|metadata, got '" + value +
+                      "'");
+    }
+    plan.kv.enabled = true;
+  } else if (k == "kv_backend") {
+    const std::string v = lower(value);
+    if (v == "cpu") {
+      plan.kv.spec.backend = Backend::Cpu;
+    } else if (v == "vulkan" || v == "gpu") {
+      plan.kv.spec.backend = Backend::Vulkan;
+    } else {
+      throw Error(ErrorCode::Config, "kv_backend must be cpu|vulkan, got '" + value + "'");
+    }
+    plan.kv.enabled = true;
+  } else if (k == "kv_profile") {
+    plan.kv.spec = kv::load_profile_json(value);
+    plan.kv.profile_path = value;
+    plan.kv.enabled = true;
+  } else if (k == "kv_tokens") {
+    plan.kv.spec.geometry.tokens = parse_size(value, "kv_tokens");
+    plan.kv.enabled = true;
+  } else if (k == "kv_selectivity") {
+    try {
+      std::size_t pos = 0;
+      const double v = std::stod(value, &pos);
+      if (pos != value.size() || !(v > 0.0) || v > 1.0) throw std::invalid_argument("range");
+      plan.kv.spec.selectivity = v;
+      plan.kv.spec.selection_ratio = v;
+      plan.kv.spec.selected_blocks = 0;
+    } catch (const std::exception&) {
+      throw Error(ErrorCode::Config,
+                  "kv_selectivity expects a fraction in (0, 1], got '" + value + "'");
+    }
+    plan.kv.enabled = true;
+  } else if (k == "kv_dtype") {
+    if (!kv::parse_dtype(lower(value), plan.kv.spec.geometry.dtype)) {
+      throw Error(ErrorCode::Config, "kv_dtype must be fp32|fp16, got '" + value + "'");
+    }
+  } else if (k == "kv_access") {
+    if (!kv::parse_access(lower(value), plan.kv.spec.access)) {
+      throw Error(ErrorCode::Config,
+                  "kv_access must be sequential|strided|random, got '" + value + "'");
+    }
+  } else if (k == "fp16_conv" || k == "kv_fp16_conv") {
+    if (!kv::parse_fp16_conv(lower(value), plan.kv.spec.fp16_conv)) {
+      throw Error(ErrorCode::Config,
+                  "fp16_conv must be auto|f16c|scalar, got '" + value + "'");
+    }
+  } else if (k == "gpu_memory" || k == "kv_gpu_memory") {
+    if (!parse_gpu_memory(lower(value), plan.kv.spec.gpu_memory)) {
+      throw Error(ErrorCode::Config,
+                  "gpu_memory must be zero-copy|staged, got '" + value + "'");
+    }
+  } else if (k == "vulkan_device" || k == "kv_vulkan_device") {
+    const int index = to_int(value);
+    plan.kv.spec.vulkan_device_index = index;
+    plan.gpu.vulkan_device_index = index;  // the aggressor honours the same explicit device
   } else {
     throw Error(ErrorCode::Config,
                 "unknown contention config key '" + key +
                     "'; valid keys: cpu_workload cpu_size cpu_stride cpu_seed cpu_accumulators "
                     "gpu_workload gpu_size gpu_stride gpu_seed threads warmup repetitions "
-                    "cooldown_ms sets order_seed randomize_order pin scenario out force");
+                    "cooldown_ms sets order_seed randomize_order pin scenario out force "
+                    "kv_op kv_backend kv_profile kv_tokens kv_selectivity kv_dtype kv_access "
+                    "fp16_conv gpu_memory vulkan_device");
   }
 }
 
@@ -1031,6 +1732,76 @@ void validate_contention_plan(ContentionPlan& plan) {
     plan.cpu.warnings.emplace_back(
         "cpu and gpu streams use different warmup/repetition counts; the comparison assumes the "
         "same protocol on both sides");
+  }
+
+  if (!plan.kv.enabled) return;
+
+  // ---- KV primary stream (M6) -------------------------------------------
+  kv::validate(plan.kv.spec, "kv contention");
+  const bool on_cpu = (plan.kv.spec.backend == Backend::Cpu);
+  const bool on_gpu = !on_cpu;
+  if (on_gpu && !kv::kv_gpu_supports(plan.kv.spec.op)) {
+    // Distinguish "this binary has no Vulkan" from "this op has no GPU kernel": the two
+    // need different fixes, and a misleading message wastes a measurement session.
+    if (!build::kHaveVulkan) {
+      throw Error(ErrorCode::BackendUnavailable,
+                  "kv contention: this binary was built without Vulkan support, so no KV "
+                  "operation can run on the GPU (rebuild without -DUMB_ENABLE_VULKAN=OFF)");
+    }
+    throw Error(ErrorCode::Config,
+                std::string("kv contention: op '") + std::string(kv::cli_name(plan.kv.spec.op)) +
+                    "' has no GPU kernel (supported on the GPU: scan, scoring, gather, compact, "
+                    "quant); run it as a CPU KV stream or pick another op");
+  }
+  if (!plan.kv.spec.validate) {
+    throw Error(ErrorCode::Config,
+                "kv contention: reference verification must stay enabled (validate = true); a "
+                "contention run may not report an unverified KV stream");
+  }
+  if (plan.sets < 3) {
+    throw Error(ErrorCode::Usage,
+                "kv contention: --sets must be >= 3 so the ordering and run-to-run variability "
+                "are measurable (got " +
+                    std::to_string(plan.sets) + ")");
+  }
+  // The aggressor is the opposite stream: sequential or random read, sustained, and sized
+  // so it competes for the same memory rather than fitting in cache.
+  Config& aggressor = on_cpu ? plan.gpu : plan.cpu;
+  const std::string label = on_cpu ? "gpu" : "cpu";
+  if (aggressor.workload != Workload::SequentialRead &&
+      aggressor.workload != Workload::RandomRead) {
+    throw Error(ErrorCode::Config,
+                "kv contention: the " + label +
+                    " aggressor must be sequential-read or random-read (got '" +
+                    std::string(cli_name(aggressor.workload)) +
+                    "'); a different pattern would not be a sustained streaming load");
+  }
+  if (on_cpu) {
+    constexpr std::uint64_t kMinAggressor = 64ull << 20;
+    constexpr std::uint64_t kMaxAggressor = 256ull << 20;
+    if (aggressor.working_set_bytes < kMinAggressor ||
+        aggressor.working_set_bytes > kMaxAggressor) {
+      throw Error(ErrorCode::Config,
+                  "kv contention: the GPU aggressor working set must be 64 MiB..256 MiB (got " +
+                      human_bytes(aggressor.working_set_bytes) +
+                      "); a smaller one would be cache-resident and stop competing for DRAM");
+    }
+  } else {
+    if (aggressor.threads != 4 && aggressor.threads != 8) {
+      throw Error(ErrorCode::Config,
+                  "kv contention: the CPU aggressor must use 4 or 8 threads (got " +
+                      std::to_string(aggressor.threads) +
+                      "); 0 (all CPUs) would starve the GPU KV stream instead of competing");
+    }
+    if (aggressor.pin == PinPolicy::None) {
+      aggressor.warnings.emplace_back(
+          "the CPU aggressor is unpinned; workers can migrate between cores, so the "
+          "co-execution effect is not attributable to a fixed CPU set (use --pin physical)");
+    }
+  }
+  if (!plan.kv.profile_path.empty()) {
+    // The profile is the source of the geometry; flags applied afterwards win, as in `kv`.
+    plan.kv.spec.label = plan.kv.spec.label.empty() ? "kv-contention" : plan.kv.spec.label;
   }
 }
 
@@ -1077,6 +1848,20 @@ std::string describe_contention_plan(const ContentionPlan& plan) {
   os << "sets          = " << plan.sets << ", cooldown " << plan.cooldown_ms << " ms, order "
      << (plan.randomize_order ? "randomised" : "fixed") << " (seed " << plan.order_seed << ")\n";
   os << "out           = " << plan.out_dir << '\n';
+  if (plan.kv.enabled) {
+    const kv::Spec& spec = plan.kv.spec;
+    os << "kv primary    = " << kv::cli_name(spec.op) << " on "
+       << (spec.backend == Backend::Cpu ? "cpu" : "gpu") << ", "
+       << spec.geometry.tokens << " tokens, " << human_bytes(spec.geometry.pool_bytes())
+       << " pool, " << spec.selected() << " of " << spec.geometry.blocks() << " blocks\n";
+    os << "kv aggressor  = "
+       << cli_name(spec.backend == Backend::Cpu ? plan.gpu.workload : plan.cpu.workload) << " on "
+       << (spec.backend == Backend::Cpu ? "gpu" : "cpu") << '\n';
+    os << "kv profile    = " << (plan.kv.profile_path.empty() ? "<flags>" : plan.kv.profile_path)
+       << '\n';
+    os << "conditions    = primary_only, aggressor_only, concurrent (the last two need a usable "
+          "GPU when the KV stream runs on the CPU)\n";
+  }
   return os.str();
 }
 

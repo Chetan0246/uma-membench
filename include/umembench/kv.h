@@ -17,11 +17,13 @@
 // contiguous allocation so that "the working set" is one measurable region.
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "umembench/config.h"
+#include "umembench/serialize.h"
 
 namespace umb::kv {
 
@@ -368,7 +370,8 @@ struct GpuKvPass {
 
 /// Runs `total_reps` repetitions of the operation on the device. Inputs are read from and
 /// outputs written back into `ws`, so the CPU reference can verify them afterwards.
-GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps);
+GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps,
+                        const struct PassGates* gates = nullptr, int warmup = 0);
 
 /// Compares the GPU outputs now held in `ws` against the CPU reference buffers
 /// (`ws.ref_*`) and the reference outcome. Empty string on success.
@@ -378,12 +381,27 @@ std::string verify_gpu_against_reference(const Spec& spec, Workspace& ws, std::u
 // ---------------------------------------------------------------------------
 // Experiment driver
 // ---------------------------------------------------------------------------
+/// Hooks the contention driver uses to release the KV stream into the same measured
+/// window as the aggressor stream: `warmup` fires before the first repetition and
+/// `measured` before the first measured one (same two-gate design as the CPU/GPU
+/// backends). Both are called from the measuring thread.
+struct PassGates {
+  std::function<void()> warmup;
+  std::function<void()> measured;
+};
+
 /// Runs one KV experiment: allocation/initialisation separated from the measured
 /// repetitions, reference validation, raw rows, metadata and statistics. Returns a
 /// process exit code and throws umb::Error on failure.
 /// `summary` (optional) receives the per-run medians for the sweep CSV.
 int run_kv_experiment(Spec spec, const std::string& out_dir, bool force,
                       KvRunSummary* summary = nullptr);
+
+/// Runs the same pass as `run_kv_experiment` but writes nothing: the caller (the UMA
+/// contention driver) serialises one merged experiment per condition. `outcome` and
+/// `cfg` receive exactly what would have been written. Throws
+/// umb::Error{Verification} on a reference mismatch, i.e. before anything is written.
+int run_kv_pass(Spec spec, const PassGates* gates, RunOutcome& outcome, Config& cfg);
 
 /// Human-readable summary of a spec, for --dry-run.
 std::string describe_spec(const Spec& spec);

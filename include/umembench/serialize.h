@@ -76,6 +76,17 @@ struct ContentionInfo {
   // The baseline/sibling experiment ids this condition is compared against.
   std::string cpu_baseline_id, gpu_baseline_id;
 
+  // KV primary stream (M6). Empty `kv_op` means the primary stream is a plain memory
+  // workload, i.e. the M2 behaviour; nothing here is filled in when no KV op ran.
+  std::string primary_stream;    // "cpu" | "gpu" | "cpu-kv:scan" | "gpu-kv:gather"
+  std::string secondary_stream;  // "gpu" | "cpu"
+  std::string kv_op;
+  std::string kv_backend;  // "cpu" | "vulkan"
+  std::string kv_profile;
+  std::uint64_t kv_tokens = 0, kv_pool_bytes = 0, kv_selected_blocks = 0;
+  double kv_selectivity = 0.0;
+  std::string kv_reference_result;  // "match" | "disabled" | mismatch description
+
   int cooldown_ms = 0;
   int sets = 1;
   bool randomize_order = false;

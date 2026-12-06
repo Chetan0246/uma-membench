@@ -209,7 +209,61 @@ std::vector<Measurement> measured_metrics(const Spec& spec, const Traffic& traff
 
 }  // namespace
 
-int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSummary* summary) {
+namespace {
+
+/// Experiment id implied by the spec (op, dtype, geometry, selection, pin, label).
+std::string experiment_id_for(const Spec& spec) {
+  const Geometry& g = spec.geometry;
+  std::ostringstream id;
+  id << "kv-" << cli_name(spec.op) << '-' << to_string(g.dtype) << '-' << g.tokens << "tok-"
+     << g.block_tokens << "bt-" << g.layers << "L" << g.kv_heads << "H" << g.head_dim << "D";
+  if (spec.backend == Backend::Vulkan) {
+    id << "-vulkan-" << to_string(spec.gpu_memory);
+  } else if (g.dtype == DType::Fp16) {
+    id << '-' << to_string(spec.fp16_conv);
+  }
+  if (spec.selectivity > 0.0) {
+    char sel[32];
+    std::snprintf(sel, sizeof(sel), "-sel%.4g", spec.selectivity);
+    id << sel;
+  }
+  if (spec.pin != PinPolicy::None) id << "-pin" << to_string(spec.pin);
+  if (!spec.label.empty()) {
+    id << '-' << internal::sanitize(spec.label);
+  }
+  return internal::sanitize(id.str());
+}
+
+/// Creates (or clears, with `force`) the experiment directory. Done before the pass so
+/// a name collision fails fast instead of after minutes of measurement.
+fs::path prepare_output_dir(const std::string& out_dir, const std::string& experiment_id,
+                            bool force) {
+  const fs::path dir = fs::path(out_dir) / experiment_id;
+  std::error_code ec;
+  if (fs::exists(dir, ec)) {
+    if (!force) {
+      throw Error(ErrorCode::Config, "output directory already exists: " + dir.string() +
+                                         " (use --force to replace it)");
+    }
+    fs::remove_all(dir, ec);
+    if (ec) throw Error(ErrorCode::Config, "cannot clear " + dir.string() + ": " + ec.message());
+  }
+  fs::create_directories(dir, ec);
+  if (ec) throw Error(ErrorCode::Config, "cannot create " + dir.string() + ": " + ec.message());
+  return dir;
+}
+
+/// One complete KV pass and everything that would be serialised for it.
+struct PassOutput {
+  RunOutcome outcome;
+  Config cfg;
+  HardwareSnapshot hw;
+};
+
+/// Allocation, initialisation, reference run, measured repetitions and verification.
+/// Throws (before returning) on a reference mismatch, so no caller can serialise an
+/// unverified result. Nothing is written here: the two public entry points decide that.
+PassOutput execute_pass(Spec spec, const PassGates* gates, KvRunSummary* summary) {
   // Resolve the decode strategy once, so the reference and the measured kernels are
   // guaranteed to use the same one.
   spec.fp16_conv = resolve_fp16_conv(spec.fp16_conv);
@@ -267,20 +321,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   if (!spec.label.empty()) {
     id << '-' << internal::sanitize(spec.label);
   }
-  const std::string experiment_id = internal::sanitize(id.str());
-  const fs::path dir = fs::path(out_dir) / experiment_id;
-
-  std::error_code ec;
-  if (fs::exists(dir, ec)) {
-    if (!force) {
-      throw Error(ErrorCode::Config, "output directory already exists: " + dir.string() +
-                                         " (use --force to replace it)");
-    }
-    fs::remove_all(dir, ec);
-    if (ec) throw Error(ErrorCode::Config, "cannot clear " + dir.string() + ": " + ec.message());
-  }
-  fs::create_directories(dir, ec);
-  if (ec) throw Error(ErrorCode::Config, "cannot create " + dir.string() + ": " + ec.message());
+  const std::string experiment_id = experiment_id_for(spec);
 
   const ScopedTimer wall;
 
@@ -376,7 +417,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   Config cfg;
   cfg.name = spec.label.empty() ? experiment_id : spec.label;
   cfg.experiment_id = experiment_id;
-  cfg.out_dir = out_dir;
+  cfg.out_dir.clear();  // filled by the caller that owns the directory
   cfg.backend = spec.backend;
   cfg.gpu_memory = spec.gpu_memory;
   cfg.workload = workload_for(spec.op);
@@ -387,7 +428,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   cfg.warmup = spec.warmup;
   cfg.repetitions = spec.repetitions;
   cfg.seed = spec.seed;
-  cfg.force = force;
+  cfg.force = false;
 
   RunOutcome outcome;
   outcome.experiment_id = experiment_id;
@@ -487,7 +528,7 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
   QuantError quant_error;  // measured once after the GPU pass
 
   if (on_gpu) {
-    gpu_pass = run_kv_op_gpu(spec, ws, total_reps);
+    gpu_pass = run_kv_op_gpu(spec, ws, total_reps, gates, spec.warmup);
     for (int rep = 0; rep < total_reps; ++rep) {
       windows[static_cast<std::size_t>(rep)] = gpu_pass.reps[static_cast<std::size_t>(rep)].e2e_ms;
     }
@@ -509,8 +550,13 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
     // The shared harness guarantees that a throwing worker still participates in every
     // barrier; without that, a failed slice would hang the whole experiment.
     const std::vector<int>* pin_cpus = pin_plan.cpus.empty() ? nullptr : &pin_plan.cpus;
+    // Gates are optional; run_repetitions must not be handed an empty callable.
+    std::function<void()> gate_warmup = gates != nullptr ? gates->warmup : std::function<void()>{};
+    std::function<void()> gate_measured =
+        gates != nullptr ? gates->measured : std::function<void()>{};
     const auto timings = parallel::run_repetitions(
-        workers, total_reps, spec.warmup, nullptr, nullptr,
+        workers, total_reps, spec.warmup, gate_warmup ? &gate_warmup : nullptr,
+        gate_measured ? &gate_measured : nullptr,
         [&](int w, int rep) -> std::uint64_t {
           const std::uint64_t begin = std::min(items, per * static_cast<std::uint64_t>(w));
           const std::uint64_t finish = std::min(items, begin + per);
@@ -609,7 +655,6 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
                 "kv reference comparison failed for " + std::string(cli_name(spec.op)) + ": " +
                     mismatch + "(no artefacts written)");
   }
-  write_results(dir.string(), cfg, hw, outcome);
 
   if (summary != nullptr) {
     std::vector<double> useful_values;
@@ -693,7 +738,29 @@ int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSu
                 units[metric].c_str(), s.n, s.median, s.mean, s.stdev, s.max);
   }
   std::printf("\ntraffic def: %s\n", traffic_definition(spec.op).c_str());
+  return PassOutput{std::move(outcome), std::move(cfg), std::move(hw)};
+}
+
+}  // namespace
+
+int run_kv_experiment(Spec spec, const std::string& out_dir, bool force, KvRunSummary* summary) {
+  // Resolve and validate first: the experiment id (and therefore the output directory)
+  // depends on the resolved decode mode and selection.
+  spec.fp16_conv = resolve_fp16_conv(spec.fp16_conv);
+  validate(spec);
+  const fs::path dir = prepare_output_dir(out_dir, experiment_id_for(spec), force);
+  PassOutput pass = execute_pass(std::move(spec), nullptr, summary);
+  pass.cfg.out_dir = out_dir;
+  pass.cfg.force = force;
+  write_results(dir.string(), pass.cfg, pass.hw, pass.outcome);
   std::printf("wrote: %s/{metadata.json,raw.csv,summary.csv}\n", dir.string().c_str());
+  return 0;
+}
+
+int run_kv_pass(Spec spec, const PassGates* gates, RunOutcome& outcome, Config& cfg) {
+  PassOutput pass = execute_pass(std::move(spec), gates, nullptr);
+  outcome = std::move(pass.outcome);
+  cfg = std::move(pass.cfg);
   return 0;
 }
 

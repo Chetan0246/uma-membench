@@ -11,11 +11,13 @@ Three files per experiment, in `<out>/<experiment_id>/`:
 All three are written to `<name>.tmp` and then `rename()`d, so a crash never leaves a truncated
 file under a final name, and `metadata.json` never exists for an incomplete run.
 
-Schema version: **`metadata.schema.version = "1.5"`**. Version history: `1.0` (M0), `1.1` (CPU
+Schema version: **`metadata.schema.version = "1.6"`**. Version history: `1.0` (M0), `1.1` (CPU
 engine: workload vocabulary, phases, byte definitions), `1.2` (contention: per-row backend,
 `contention` block), `1.3` (KV module: `kv` block, `total_traffic_gbps`, `verify_ms`), `1.4` (M4:
 `cpu_pin` block, `kv.fp16_conv`, `contention.sets`), `1.5` (M5.1: device-side
-timestamps, `kernel_ms`/`e2e_ms`/`dispatch_overhead_ms`/`transfer_ms`). All changes are additive or renames, described
+timestamps, `kernel_ms`/`e2e_ms`/`dispatch_overhead_ms`/`transfer_ms`), `1.6` (M6: a KV operation as
+the contention primary stream — `contention.primary_stream`/`secondary_stream` and the
+`contention.kv` block). All changes are additive or renames, described
 in §5; the meaning of a stored value never changes silently, and `raw.csv` has not needed a new
 column since 1.2.
 
@@ -450,6 +452,30 @@ Added fields (additive, ignore-if-unknown): `workload.cli_name`, `.elements`,
   order, `threads` is the worker count.
 * A KV run whose reference comparison fails exits 5 and leaves no `metadata.json`, like any other
   verification failure.
+
+### 5.6 Added in schema 1.6 (M6)
+
+Optional keys inside `metadata.contention`, written when the primary stream of a contention
+condition is a KV operation (absent for the M2 CPU-vs-GPU mode, which is unchanged):
+
+| Key | Meaning |
+|---|---|
+| `primary_stream` | `cpu` / `gpu` / `cpu-kv:<op>` / `gpu-kv:<op>` — which stream the ratios grade |
+| `secondary_stream` | the other stream (`gpu` / `cpu`) |
+| `kv.op`, `kv.backend`, `kv.profile` | the KV operation, the engine it ran on, and the JSON profile that defined its geometry |
+| `kv.tokens`, `kv.pool_bytes`, `kv.selected_blocks`, `kv.selectivity` | the measured geometry |
+| `kv.reference_result` | the per-pass reference verdict (`match` / `disabled`); a mismatch aborts the run (exit 5) before this file is written |
+
+`contention.json` moves 1.0 → **1.1** additively: `stream_roles`, `kv_primary`, per-ratio
+`roles` (primary/secondary baseline, concurrent and slowdown) and the generic
+`clock_accounting.primary_clock_ratio` / `clock_expected_slowdown` /
+`unexplained_slowdown`. `contention-ratios.csv` appends 13 columns
+(`primary_stream`, `secondary_stream`, `primary_metric`, `secondary_metric`,
+`primary_baseline`, `primary_concurrent`, `primary_slowdown`, `secondary_baseline`,
+`secondary_concurrent`, `secondary_slowdown`, `primary_clock_ratio`,
+`clock_expected_slowdown`, `unexplained_slowdown`); the pre-existing `cpu_*`/`gpu_*` columns
+keep their meaning (the stream that ran on that backend), so older readers and older datasets
+remain valid.
 
 ### 5.4 Added in schema 1.4 (M4)
 

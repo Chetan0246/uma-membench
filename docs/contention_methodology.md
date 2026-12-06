@@ -29,6 +29,25 @@ Every contention experiment is a set of three conditions over the same two workl
   GPU number is invented or extrapolated.
 * Each condition is written as a normal experiment directory (`metadata.json`, `raw.csv`,
   `summary.csv`), so any single result can be re-analysed independently of the set.
+* **Since M6 one of the two streams can be a KV operation.** With `--kv-op` the condition set
+  becomes `primary_only` / `aggressor_only` / `concurrent`:
+
+  | KV engine | primary stream | aggressor stream |
+  |---|---|---|
+  | `--kv-backend cpu` | the KV op on the CPU (`--pin physical` recommended) | GPU `sequential-read`/`random-read`, 64–256 MiB |
+  | `--kv-backend gpu` | the KV op on the Vulkan device (`--vulkan-device 0`) | CPU `sequential-read`/`random-read`, 4 or 8 pinned threads |
+
+  Both streams keep the same protocol (warm-up, repetitions), the same gates and the same
+  reporting path; only the *metric* that represents the primary stream differs (`effective_bandwidth_gbps`
+  for every memory-walking op, `latency_us_per_selection` for `topk`, which is one global
+  ranking and has no meaningful bandwidth). The aggressor is sized so it cannot be
+  cache-resident and its thread count is restricted to 4 or 8 so it competes with the GPU
+  rather than starving it by occupying every core.
+* **Verification is mandatory in KV mode.** Every KV pass is compared with the
+  single-threaded reference; a mismatch aborts the run with exit code 5 before any
+  `metadata.json` is written, and `contention.json` is therefore never produced for an
+  unverified set. `contention.kv.reference_result` records the verdict for the passes that did
+  run.
 
 ## 2. Controls
 
@@ -259,7 +278,23 @@ PYTHONPATH=python python3 -m uma_membench contention-plot    samples/contention/
 Contention configs live in `experiments/contention_*.conf` and accept the same keys as the CLI
 flags (`cpu_*`, `gpu_*`, `threads`, `sets`, `cooldown_ms`, `order_seed`, `scenario`, `out`, …).
 
-## 11. Limitations
+## 11. A KV operation under contention (M6)
+
+| Question | What is measured | What is *not* claimed |
+|---|---|---|
+| Does a KV operation lose bandwidth when another engine streams memory? | the same op, same geometry, isolated vs concurrent; slowdown with 95 % bootstrap CI over the sets | no DRAM-controller attribution, no "which resource" claim |
+| Is the loss a clock effect? | `clock_expected_slowdown` from the clocks sampled *during* the window, `unexplained_slowdown = observed / expected` | the decomposition is first-order; for a GPU primary stream it uses `pp_dpm_sclk`, a clock, not a throughput |
+| Does the effect depend on the working set? | cache-fit (1024 tokens) vs DRAM-bound (16384 tokens) points in `scripts/kv_contention_matrix.sh` | no interpolation between measured points |
+| Does the effect depend on selectivity? | 5 % and 25 % selection points | a real attention trace (§ "KV workloads are synthetic") |
+
+Reading a KV-contention row: `primary_stream` says which stream the slowdown belongs to
+(`cpu-kv:scan`, `gpu-kv:gather`, ...), `primary_slowdown >= 1` means slower than alone, and
+`secondary_slowdown` is the aggressor's own slowdown over the same window. A concurrent
+condition where the primary stream is faster than alone is reported as-is and is not
+"corrected": it means the clocks moved (see §7), which is exactly what the clock columns exist
+to expose.
+
+## 12. Limitations
 
 1. **No PMU counters** → no DRAM traffic, no stall attribution, no bank/row-buffer analysis.
    Everything about *why* a stream slowed is out of reach; only rates, clocks and temperatures are

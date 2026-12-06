@@ -306,3 +306,79 @@ simulation results would need their own validation methodology before being publ
 2. **M3 before M4.** The UMA contention question is the project's differentiator; KV-cache
    workloads are a special case of the access patterns M2/M3 will already provide.
 3. **M5 last.** Near-memory experiments need a stable, low-variance instrument to be meaningful.
+
+## M6 — KV operations under UMA contention (done)
+
+Delivered: a KV primary stream inside the contention engine. `uma-bench contention --kv-op
+<op> --kv-backend cpu|gpu` runs any of the 7 CPU KV ops (or 5 GPU KV ops) against a
+sustained aggressor on the other engine of the same die — a sequential/random GPU read of
+64–256 MiB when the KV stream is on the CPU, a pinned 4/8-thread CPU sequential/random read
+when it is on the GPU. The condition set is `primary_only` / `aggressor_only` /
+`concurrent`, randomised per set (`--order-seed`), repeated (`--sets >= 3`), with a recorded
+cooldown, the two `StartGate` rendezvous (`warmup_wait_us`, `measured_skew_us`), 2 ms clock
+sampling, RAPL energy and the clock decomposition (`clock_expected_slowdown`,
+`unexplained_slowdown`) — the same machinery as the M2 CPU-vs-GPU mode, now shared by one
+reporting path (`stream_roles`, primary/secondary columns).
+
+* **Verification cannot be switched off.** Every KV pass is compared against the
+  single-threaded reference; a mismatch throws `ErrorCode::Verification` and the run exits
+  **5** before any `metadata.json` is written (`kv_stream_failure` preserves the code).
+* The KV stream's own prepare/finalize rows are kept in the merged `raw.csv`, tagged with
+  its backend, so allocation, reference cost and verification stay visible and excluded
+  from the statistics.
+* Schema: `metadata.schema.version` 1.5 → **1.6** (additive `metadata.contention.kv`
+  block, `primary_stream`/`secondary_stream`), `contention.json` 1.0 → **1.1** (additive
+  `stream_roles`, `kv_primary`, per-ratio `roles`, generic clock-decomposition fields), and
+  `contention-ratios.csv` gains 13 appended columns; every pre-existing column keeps its
+  meaning, so older datasets still load.
+
+Findings that shaped it:
+* A KV op on the GPU finishes its warm-up ~100× faster than a pinned 4-thread CPU
+  aggressor, so the warm-up gate wait is large (recorded as `warmup_wait_us`). The measured
+  windows still start together — the skew is a wait, not a misalignment — and the audit
+  flags a >5 % clock drop between the isolated and concurrent conditions instead.
+* Inside contention, `--kv-backend gpu` at 1024 tokens already shows the primary stream
+  losing 1.5–1.75× of its bandwidth to a 4-thread CPU read, while the CPU aggressor loses
+  ~0 % — the asymmetry an on-die fabric contention story has to explain.
+
+Gate evidence: both builds 0 warnings, `ctest` 3/3 (128 C++ cases), 30 pytest cases at the
+time of the change, and smoke runs of `kv:scan` (CPU) and `kv:scan` (GPU) with non-zero
+slowdown and a valid clock decomposition.
+
+## M7 — Parameterized Modeled NMC engine and IEEE CAL figures (done)
+
+Delivered inside `analysis/umb_analysis/`:
+
+* **`nmc_model.py`** — the model
+  `T_nmc_ms(o) = T_launch_ms + max(total_bytes / (alpha_o · m_bw · B_host_peak), flops / F_nmc) · 1e3`
+  over the documented grid (`m_bw` ∈ {2,4,8}, `T_launch` ∈ {1,5,20} µs, `alpha_o` = 1.0 for
+  coalesced ops and {0.25,0.5,0.75} (plus the measured random/sequential anchor) for
+  irregular ones, `F_nmc` ∈ {0.1,0.25}·`F_gpu_peak`). Every symbol is measured on this
+  machine or an explicitly stated assumption; when `F_gpu_peak` is uncalibrated the compute
+  term is reported unavailable rather than invented. Break-even `S*` (bytes, tokens, MiB)
+  and `rho*` are solved in closed form from the two straight lines.
+* **Boundary collapse** is a unit test: at `m_bw = 1, alpha = 1, T_launch = T_dispatch_min,
+  B_host_peak = B_gpu_peak, F_nmc = F_gpu_peak` the model equals the M5 roofline's
+  `T_roofline_total_ms` within 1e-9 for all 7 ops × 3 sizes × 3 selectivities.
+* **`paper_figures.py`** — four vector PDFs at exactly 3.5 in (single) or 7.16 in (double)
+  column width, 8 pt minimum font, Okabe-Ito palette, and a save path that *refuses* to ship
+  any text that falls outside the canvas. Figures that lack data are skipped with a
+  reason and record which experiments they used (or would have used).
+* **`audit_paper_dataset.py`** — one command validates a dataset (verification, forbidden
+  devices, duration sanity, `eta_gpu <= 1.05`, CV, >5 % clock drift) and writes
+  `paper_audit.json` + `paper_summary.json` (headline metrics ready to cite), including a
+  byte-identical regeneration check of the Modeled NMC tables.
+
+Findings that shaped it:
+* The GPU "peak" was measured at 256 MiB only, so a legitimate 64 MiB scan exceeded the
+  roofline by 5.4 % and the audit flagged it. `scripts/gpu_baseline.sh` now takes the best
+  of {64, 256} MiB for two coalesced readers and records every candidate
+  (`b_gpu_peak 42.28 GB/s, T_dispatch_min 0.0594 ms` on this machine).
+* `selected_blocks = round(rho · blocks)` makes the *achieved* selectivity depend on the
+  block count (0.0498 at 256 tokens vs 0.0508 at 4096), which fragmented every sweep into
+  one-point series. Selectivity is bucketed to two decimals for series identity while the
+  exact achieved value stays in the metadata.
+* Contended runs must be excluded from the isolated curves, or the contention effect
+  becomes the slope of a line.
+* `metadata.schema.version` had stayed at `"1.2"` since M2 while the documentation claimed
+  1.5: the emitted version is now 1.6 and follows the documented history.

@@ -8,8 +8,20 @@
 #include <vector>
 
 #include "umembench/config.h"
+#include "umembench/error.h"
+#include "umembench/kv.h"
 
 namespace umb {
+
+/// Optional KV primary stream (M6). When `enabled`, the primary stream is a KV
+/// operation and the other stream is a plain sustained memory aggressor:
+///   KV on the CPU -> the GPU runs the aggressor (plan.gpu: sequential|random-read)
+///   KV on the GPU -> the CPU runs the aggressor (plan.cpu: sequential|random-read)
+struct KvContention {
+  bool enabled = false;
+  kv::Spec spec;
+  std::string profile_path;  // recorded, so the geometry can be reproduced exactly
+};
 
 /// Rendezvous point that releases the CPU and GPU streams into their *measured*
 /// window together. Each stream calls `arrive_and_wait()` exactly once, from inside
@@ -57,6 +69,8 @@ struct ContentionPlan {
   std::uint64_t order_seed = 7;
   bool force = false;
   bool include_gpu = true;  // false => CPU-only baseline only
+
+  KvContention kv;  // empty unless --kv-op/kv_profile was given
 };
 
 /// Derived comparison of one concurrent condition against its baselines.
@@ -108,6 +122,20 @@ void apply_contention_kv(ContentionPlan& plan, const std::string& key, const std
 /// Normalises (backend pins, stride rules) and validates both stream configs plus
 /// the plan-level fields. Throws umb::Error{Config}/{Usage}.
 void validate_contention_plan(ContentionPlan& plan);
+
+/// First-order clock decomposition used by every contention report: the slowdown a
+/// stream's own clock change explains, and what is left unexplained.
+struct ClockDecomposition {
+  double clock_ratio = 0.0;           // concurrent / baseline
+  double expected_slowdown = 0.0;     // 1 / clock_ratio
+  double unexplained_slowdown = 0.0;  // observed / expected
+};
+ClockDecomposition decompose_slowdown(double observed_slowdown, double baseline_clock_mhz,
+                                      double concurrent_clock_mhz);
+
+/// Wraps a failed KV primary stream for the contention driver. Exists so the error code
+/// travels with the message: a verification failure must still exit 5 (fail-before-write).
+Error kv_stream_failure(const std::string& detail, ErrorCode code);
 
 std::string describe_contention_plan(const ContentionPlan& plan);
 

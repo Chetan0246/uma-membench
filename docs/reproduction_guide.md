@@ -88,6 +88,44 @@ The scripts write only into the directory you pass; `--force` is used internally
 replaces an existing experiment id. Expected shape of the regenerated report (this platform):
 76 experiments, 1 provenance group, 8/8 analyses available, 12 CSVs, 10 PNGs.
 
+### 3a. The paper dataset (M6 + M7)
+
+The IEEE CAL artefact is produced by two commands, in this order. The first one touches the
+hardware (hours on a full grid, minutes with `--smoke`); the second one touches nothing and
+rebuilds every table, figure and audit from the stored dataset.
+
+```sh
+# 1. measure: GPU baseline, CPU peak, M4 CPU KV sweep, M5 Vulkan KV sweep, M6 KV contention
+#    (records AC/battery, governor/EPP, kernel and git commit; refuses llvmpipe)
+./scripts/run_paper_dataset.sh results/paper_dataset
+
+# 2. regenerate every paper artefact from the dataset alone
+./scripts/reproduce_paper.sh results/paper_dataset reports/paper
+```
+
+`--smoke` runs a reduced grid (3 token counts, 2 selectivities, one contention aggressor) in
+a few minutes; it exercises the whole path and is what CI runs:
+
+```sh
+./scripts/run_paper_dataset.sh /tmp/paper_smoke --smoke
+./scripts/reproduce_paper.sh /tmp/paper_smoke /tmp/paper_smoke/paper
+python3 analysis/tests/audit_paper_dataset.py /tmp/paper_smoke --out /tmp/paper_smoke/paper
+```
+
+`reports/paper/` then contains:
+
+| File | What it is |
+|---|---|
+| `paper_audit.json` | every check on the dataset (verification, devices, durations, `eta_gpu <= 1.05`, CV, >5 % clock drift) and its verdict |
+| `paper_summary.json` | headline metrics ready to cite (B_gpu_peak, T_dispatch_min, fp16 decode speedup, kv_scan fraction of peak, contention medians), each with its source |
+| `modeled_nmc_*.csv` | the Modeled NMC tables; every model-derived column is prefixed `Modeled NMC` |
+| `paper_tables.md` | the same tables as Markdown, with the dataset and versions recorded |
+| `fig1..fig4` `.pdf` + `.png` | the four figures, exactly 3.5 in (fig2, fig3) or 7.16 in (fig1, fig4) wide |
+
+Nothing in `reports/paper/` requires the hardware again: `reproduce_paper.sh` reads only
+`metadata.json`, `raw.csv`, `gpu_baseline.json` and `contention.json`. Running it twice on the
+same dataset produces byte-identical Modeled NMC tables (checked by the audit).
+
 ## 4. Reproduce a single published experiment
 
 Every `metadata.json` is a complete description of its run, and the generated report contains a

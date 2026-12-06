@@ -358,7 +358,8 @@ bool kv_gpu_supports(Op op) {
          op == Op::CopyCompact || op == Op::QuantDequant;
 }
 
-GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps) {
+GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps,
+                        const PassGates* gates, int warmup) {
   const Geometry& g = spec.geometry;
   GpuKvPass pass;
   const std::uint64_t k = ws.selected.empty() ? spec.selected() : ws.selected.size();
@@ -586,6 +587,10 @@ GpuKvPass run_kv_op_gpu(const Spec& spec, Workspace& ws, int total_reps) {
 
   pass.reps.resize(static_cast<std::size_t>(total_reps));
   for (int rep = 0; rep < total_reps; ++rep) {
+    // Contention gates: one before the first dispatch and one before the first measured
+    // dispatch, matching the CPU-side repetition harness.
+    if (gates != nullptr && rep == 0 && gates->warmup) gates->warmup();
+    if (gates != nullptr && rep == warmup && gates->measured) gates->measured();
     check(vkResetFences(ctx.device, 1, &ctx.fence), "vkResetFences");
     const auto t0 = SteadyClock::now();
     VkSubmitInfo submit{};
@@ -743,7 +748,7 @@ namespace umb::kv {
 
 bool kv_gpu_supports(Op) { return false; }
 
-GpuKvPass run_kv_op_gpu(const Spec&, Workspace&, int) {
+GpuKvPass run_kv_op_gpu(const Spec&, Workspace&, int, const PassGates*, int) {
   throw Error(ErrorCode::BackendUnavailable,
               "kv --backend vulkan: this binary was built without the Vulkan loader or glslc");
 }

@@ -177,3 +177,40 @@ generated report.
 * Medians, spreads, cv and ratios describe these runs on this machine. No significance test is
   performed and no causal claim is drawn from a ratio. Outliers are counted (IQR) and never removed;
   the raw values stay in `raw.csv` and in the analysis `variability.csv`.
+
+## 17. UMA contention with a KV primary stream (M6)
+
+* The aggressor is a *sustained streaming read*, not a decode loop. It competes for the
+  same memory system, but a real inference engine also issues compute, which is not
+  reproduced here.
+* GPU-aggressor runs require a zero-copy device. When none is available the KV primary
+  stream runs alone and **no** aggressor/concurrent condition is recorded — the absence is
+  reported, never filled in.
+* The two streams are aligned by shared gates, not by a hardware synchronisation primitive.
+  `measured_skew_us` records the residual; the *start* of the measured windows is aligned,
+  but a KV pass whose prepare phase is long enough arrives at the gate late (recorded as
+  `warmup_wait_us`, not as interference).
+* Clock decomposition is first-order: `expected = baseline_freq / concurrent_freq`,
+  `unexplained = observed / expected`. For a GPU primary stream the clock is `pp_dpm_sclk`,
+  which is a clock and not a throughput, so its decomposition is weaker than the CPU's and
+  is labelled as such in `contention.json`.
+* Only 4 or 8 CPU aggressor threads are accepted: `0` (all CPUs) starves the GPU stream
+  instead of competing with it, which would measure scheduling, not memory.
+
+## 18. The Modeled NMC engine is a model (M7)
+
+* `m_bw`, `T_launch` and `F_nmc` are *assumptions*, not properties of any real device. The
+  model's output is the break-even location as a function of those assumptions; it is not a
+  prediction for a specific part.
+* The compute term needs a calibrated `F_gpu_peak`, which this machine does not have (M5
+  records it as uncalibrated). With `F_gpu_peak = null` the model is bandwidth-only and says
+  so in every row (`Modeled NMC F_nmc basis`).
+* `alpha_o` for irregular operations is anchored on the measured random/sequential read
+  ratio — the closest measured analogue, not a measurement of a near-memory device.
+* FLOP counts per operation are a coarse ALU count (1 per visited element, 2 for the
+  scoring FMA, 4 for the quantize/dequantize chain, log2(blocks) per top-k slot). They exist
+  to make the compute-vs-bandwidth crossover visible, not as a performance claim.
+* Break-even is only reported where two or more measured working sets exist; the figure
+  leaves the region outside the measured size range blank instead of extrapolating.
+* Every model-derived number carries the `Modeled NMC` label in its column, table and
+  figure title. A modelled value can therefore not be quoted as a measurement by accident.

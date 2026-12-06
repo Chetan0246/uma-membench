@@ -149,6 +149,18 @@ Contention mode (cpu + integrated GPU running at the same time):
   Outputs: one experiment directory per condition + contention.json,
   contention-summary.csv, contention-ratios.csv in --out.
 
+KV contention mode (M6: a KV operation as the primary stream against a memory aggressor):
+  --kv-op <name>          scan | scoring | topk | gather | compact | quant | metadata
+  --kv-backend <cpu|gpu>  where the KV operation runs (default cpu)
+  --kv-profile <file>     KV geometry profile (flags win over the file)
+  --kv-tokens <n>         tokens per layer   --kv-selectivity <0..1>
+  --kv-dtype <fp32|fp16>  --kv-access <sequential|strided|random>
+  --fp16-conv <auto|f16c|scalar>  --gpu-memory <zero-copy|staged>
+  --vulkan-device <index>
+  The other stream is the aggressor: a GPU sequential/random read (64 MiB..256 MiB) when
+  the KV op runs on the CPU, a pinned 4- or 8-thread CPU sequential/random read when it
+  runs on the GPU. Sets: primary_only, aggressor_only, concurrent (--sets >= 3 required).
+
 KV mode (synthetic KV-cache operations; see docs/kv_workload_model.md):
   --op <name>             scan | scoring | topk | gather | compact | quant | metadata
   --profile <file.json>   workload profile (geometry + workload + run sections)
@@ -216,6 +228,15 @@ CliOptions parse_contention_cli(const std::vector<std::string>& args, std::size_
   std::string config_path;
   bool no_gpu = false;
 
+  // A KV profile must be loaded before the flags are applied, so a flag always wins over
+  // the file (same rule as the `kv` subcommand).
+  for (std::size_t k = i; k + 1 < args.size(); ++k) {
+    if (args[k] == "--kv-profile") {
+      kv.emplace_back("kv_profile", args[k + 1]);
+      break;
+    }
+  }
+
   auto next_value = [&](const std::string& flag) -> std::string {
     if (i + 1 >= args.size()) throw Error(ErrorCode::Usage, flag + " requires a value");
     return args[++i];
@@ -273,6 +294,26 @@ CliOptions parse_contention_cli(const std::vector<std::string>& args, std::size_
       kv.emplace_back("cpu_stride", next_value(arg));
     } else if (arg == "--workload") {
       kv.emplace_back("cpu_workload", next_value(arg));
+    } else if (arg == "--kv-op") {
+      kv.emplace_back("kv_op", next_value(arg));
+    } else if (arg == "--kv-backend") {
+      kv.emplace_back("kv_backend", next_value(arg));
+    } else if (arg == "--kv-profile") {
+      (void)next_value(arg);  // already queued by the pre-scan above
+    } else if (arg == "--kv-tokens" || arg == "--kv-size") {
+      kv.emplace_back("kv_tokens", next_value(arg));
+    } else if (arg == "--kv-selectivity") {
+      kv.emplace_back("kv_selectivity", next_value(arg));
+    } else if (arg == "--kv-dtype") {
+      kv.emplace_back("kv_dtype", next_value(arg));
+    } else if (arg == "--kv-access") {
+      kv.emplace_back("kv_access", next_value(arg));
+    } else if (arg == "--fp16-conv") {
+      kv.emplace_back("fp16_conv", next_value(arg));
+    } else if (arg == "--gpu-memory") {
+      kv.emplace_back("gpu_memory", next_value(arg));
+    } else if (arg == "--vulkan-device") {
+      kv.emplace_back("vulkan_device", next_value(arg));
     } else if (arg == "--gpu-size-mb") {
       kv.emplace_back("gpu_size", std::to_string(size_mb_to_bytes(next_value(arg), arg)));
     } else if (arg == "--cpu-stride-bytes") {

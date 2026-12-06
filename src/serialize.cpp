@@ -238,7 +238,7 @@ void write_metadata(std::ostream& out, const Config& cfg, const HardwareSnapshot
 
   j.begin_object("schema");
   j.field_str("name", "uma-membench/metadata");
-  j.field_str("version", "1.2");
+  j.field_str("version", "1.6");
   j.field_str("generator", "uma-bench");
   j.end_object();
 
@@ -551,6 +551,22 @@ void write_metadata(std::ostream& out, const Config& cfg, const HardwareSnapshot
     j.field_int("sets", c.sets);
     j.field_bool("randomized_order", c.randomize_order);
     j.field_uint("order_seed", c.order_seed);
+    if (!c.primary_stream.empty()) {
+      j.field_str("primary_stream", c.primary_stream);
+      j.field_str("secondary_stream", c.secondary_stream);
+    }
+    if (!c.kv_op.empty()) {
+      j.begin_object("kv");
+      j.field_str("op", c.kv_op);
+      j.field_str("backend", c.kv_backend);
+      j.field_str("profile", c.kv_profile);
+      j.field_uint("tokens", c.kv_tokens);
+      j.field_uint("pool_bytes", c.kv_pool_bytes);
+      j.field_uint("selected_blocks", c.kv_selected_blocks);
+      j.field_num("selectivity", c.kv_selectivity);
+      j.field_str("reference_result", c.kv_reference_result);
+      j.end_object();
+    }
     j.field_num("run_energy_joules", c.run_energy_joules);
     j.begin_object("clocks_during_measured_window");
     j.field_int("samples", c.clock_samples);

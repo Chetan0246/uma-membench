@@ -49,6 +49,15 @@ if(UMB_ANALYSIS_PYTHON AND EXISTS "${UMB_ANALYSIS_PYTHON}")
                      ${CMAKE_CURRENT_BINARY_DIR}/analysis-report)
     set_tests_properties(umb_analysis_pipeline PROPERTIES TIMEOUT 600
                          ENVIRONMENT "MPLBACKEND=Agg")
+    # M7: the paper pipeline (Modeled NMC tables, four IEEE-width figures, dataset audit)
+    # runs end-to-end on a labelled synthetic fixture, so a broken figure fails CI.
+    add_test(NAME umb_paper_pipeline
+             COMMAND ${UMB_ANALYSIS_PYTHON}
+                     ${CMAKE_SOURCE_DIR}/analysis/tests/run_paper_check.py
+                     ${CMAKE_SOURCE_DIR}
+                     ${CMAKE_CURRENT_BINARY_DIR}/paper-check)
+    set_tests_properties(umb_paper_pipeline PROPERTIES TIMEOUT 600
+                         ENVIRONMENT "MPLBACKEND=Agg")
   else()
     message(STATUS "Analysis pipeline tests: skipped (${UMB_ANALYSIS_PYTHON} cannot import "
                    "pandas/matplotlib/numpy; override with -DUMB_ANALYSIS_PYTHON=... )")

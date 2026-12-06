@@ -209,6 +209,56 @@ touching 0.03 MiB; `block_scoring` on fp16 storage was conversion-bound before M
 decode now reaches 23.6 GB/s (scalar mode still measures 5.6 GB/s, which is the honest cost of the
 reference decoder).
 
+## KV operations under UMA contention (M6)
+
+```sh
+# a CPU KV operation against a sustained GPU aggressor
+./build/uma-bench contention --kv-op gather --kv-backend cpu --pin physical \
+    --kv-profile experiments/kv_profiles/llama3_8b_4k.json --kv-tokens 1024 --kv-selectivity 0.05 \
+    --gpu-workload random-read --gpu-size 64MiB --sets 3 --cooldown-ms 1000 \
+    --vulkan-device 0 --out results/kv-contention
+
+# a GPU KV operation against a pinned 4-thread CPU aggressor
+./build/uma-bench contention --kv-op scan --kv-backend gpu --gpu-memory zero-copy \
+    --kv-profile experiments/kv_profiles/llama3_8b_4k.json --kv-tokens 1024 \
+    --cpu-workload sequential-read --cpu-size 256MiB --threads 4 --pin physical \
+    --sets 3 --vulkan-device 0 --out results/kv-contention-gpu
+```
+
+The condition set is `primary_only` / `aggressor_only` / `concurrent`, randomised per set with a
+recorded seed, repeated (`--sets >= 3`), with two shared start gates (`warmup_wait_us`,
+`measured_skew_us`), ~2 ms clock sampling, RAPL energy and the clock decomposition
+(`clock_expected_slowdown`, `unexplained_slowdown`). Every KV pass is reference-verified; a
+mismatch exits **5** before any `metadata.json` is written. `contention-ratios.csv` gained a
+primary/secondary view (`primary_stream`, `primary_slowdown`, ...) alongside the backend-keyed
+`cpu_*`/`gpu_*` columns, so a GPU KV stream is never read as "the CPU baseline". Reproduce the
+representative matrix with `scripts/kv_contention_matrix.sh` (cache-fit and DRAM-bound points at
+5 % and 25 % selectivity; aborts if the Vulkan device is not the AMD iGPU).
+
+## Modeled NMC break-even and IEEE CAL figures (M7)
+
+The analytical layer lives in `analysis/umb_analysis/` and is *labelled as a model everywhere*:
+
+```sh
+python3 analysis/paper.py --input results/paper_dataset --output reports/paper
+# or, from a stored dataset with no hardware access at all:
+./scripts/reproduce_paper.sh results/paper_dataset reports/paper
+```
+
+| Artefact | What it contains |
+|---|---|
+| `modeled_nmc_times.csv` | `T_nmc_ms(o) = T_launch_ms + max(total_bytes/(alpha_o·m_bw·B_host_peak), flops/F_nmc)·1e3` over `m_bw` ∈ {2,4,8}, `T_launch` ∈ {1,5,20} µs, `alpha_o` = 1.0 (coalesced) or {0.25,0.5,0.75} + the measured random/sequential anchor (irregular), `F_nmc` ∈ {0.1,0.25}·`F_gpu_peak` |
+| `modeled_nmc_breakeven.csv` | exact `S*` (MiB, tokens) and `rho*` against the measured CPU, iGPU zero-copy, iGPU staged, GPU roofline and best-host series |
+| `modeled_nmc_contention.csv` | the M6 slowdown / clock decomposition per scenario and set |
+| `fig1..fig4.pdf` | 7.16 in / 3.5 in wide vector figures: op taxonomy, CPU-vs-iGPU phase diagram, contention decomposition, Modeled NMC placement map |
+| `paper_audit.json`, `paper_summary.json` | dataset verdict (verification, devices, durations, `eta_gpu <= 1.05`, CV, clock drift, deterministic regeneration) and the headline numbers |
+
+Boundary collapse is a unit test: with `m_bw = 1`, `alpha = 1`, `T_launch = T_dispatch_min`,
+`B_host_peak = B_gpu_peak` and `F_nmc = F_gpu_peak` the model equals the M5 roofline within
+1e-9 — anything else is a modelling bug, not a result. `F_gpu_peak` is *not* calibrated on this
+machine, so the compute term is reported unavailable rather than estimated, and every
+model-derived column, table and figure title carries the `Modeled NMC` label.
+
 ## Analysis pipeline
 
 `analysis/analyze.py` reads every experiment directory under `--input` and emits a report, CSVs,
@@ -287,8 +337,25 @@ uma-bench cpu --workload <name> [--size SIZE | --size-mb N] [--threads N] [--str
               [--max-size SIZE] [--out DIR] [--sweep LIST | --sweep-preset caches]
               [--name TEXT] [--experiment-id ID] [--force] [--dry-run]
 uma-bench gpu --workload strided-read [...]      Vulkan; strided-read only
+uma-bench contention [--cpu-workload W --gpu-workload W ...]
+uma-bench contention --kv-op OP [--kv-backend cpu|gpu] [--kv-profile FILE] [--kv-tokens N]
+                     [--kv-selectivity R] [--fp16-conv auto|f16c|scalar]
+                     [--gpu-memory zero-copy|staged] [--vulkan-device IDX]
+                     [--gpu-workload W --gpu-size SIZE]       (KV on the CPU)
+                     [--cpu-workload W --cpu-size SIZE --threads 4|8]  (KV on the GPU)
+                     [--pin none|physical|compact] [--sets N --cooldown-ms N --order-seed N]
+uma-bench kv --op OP [--profile FILE] [--sweep-tokens LIST] [--sweep-selectivity LIST] [...]
 uma-bench run [--set key=value]                  legacy flat form
 uma-bench --list-backends | --print-hardware | --version | --help
+```
+
+Paper pipeline:
+
+```
+scripts/run_paper_dataset.sh <out_dir> [--smoke]   measure the M4/M5/M6 dataset
+scripts/reproduce_paper.sh <dataset> <paper_dir>   tables, summary, audit, 4 PDFs (no hardware)
+scripts/gpu_baseline.sh <uma-bench> <out_dir>      B_gpu_peak (best of 64/256 MiB), T_dispatch_min
+scripts/kv_contention_matrix.sh <uma-bench> <out>  representative KV contention grid
 ```
 
 Exit codes: `0` ok, `1` usage, `2` config, `3` backend unavailable, `4` runtime, `5` verification.
@@ -302,12 +369,14 @@ uma-membench/
 │                          stats, serialize, runner
 ├── src/                   one TU per module; backends/{cpu,vulkan,factory}.cpp
 ├── shaders/memtouch.comp  Vulkan kernel (glslc -mfmt=c at build time)
-├── tests/                 49 cases: unit, per-workload smoke, CLI, sweep, schema
+├── tests/                 128 C++ cases: unit, per-workload smoke, CLI, sweep, schema, contention
 ├── python/uma_membench/   io.py, stats.py, plots.py, cli.py  (stdlib except matplotlib)
 ├── experiments/*.conf     checked-in configurations
 ├── analysis/              research report pipeline (pandas + matplotlib) + tests
+├── analysis/umb_analysis/ loader, summary, figures, report, roofline, nmc_model, paper_figures
 ├── samples/cpu-sweep/     saved sample experiments + reproduction instructions
-├── scripts/sweep.sh, docs/, results/ (generated)
+├── scripts/               sweep/contention/kv/gpu-baseline + run_paper_dataset + reproduce_paper
+├── docs/, results/ (generated)
 ```
 
 ## Research validity

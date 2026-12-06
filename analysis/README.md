@@ -68,11 +68,30 @@ reports/
 7. **No units-free axes**: every axis states its unit (GB/s = 10⁹ B/s, ns, µs, MiB, bytes,
    threads), and the byte definition used for a rate is quoted in the report.
 
+## Paper artefacts (M7)
+
+```sh
+python3 analysis/paper.py --input <dataset> --output <paper_dir>
+# or, including the dataset audit: scripts/reproduce_paper.sh <dataset> <paper_dir>
+```
+
+| Module | Role |
+|---|---|
+| `umb_analysis/nmc_model.py` | the parameterized **Modeled NMC** engine (labelled model; boundary-collapse tested against the M5 roofline) and its tables |
+| `umb_analysis/paper_figures.py` | the four IEEE CAL figures (exactly 3.5 in / 7.16 in, 8 pt minimum, Okabe-Ito, refuses to ship clipped text) |
+| `umb_analysis/roofline.py` | the measured GPU roofline the model collapses onto at its boundary |
+| `tests/audit_paper_dataset.py` | dataset audit -> `paper_audit.json` + `paper_summary.json` |
+| `tests/test_nmc_model.py`, `tests/test_paper_figures.py`, `tests/test_paper_audit.py` | the suites behind those claims |
+
+A figure without the data it needs is skipped with a reason; the region outside the measured
+working-set range stays blank instead of being extrapolated.
+
 ## Tests
 
 ```sh
-python3 analysis/make_synthetic_dataset.py       # regenerate the labelled demo dataset
-python3 -m unittest discover -s analysis/tests   # 20 tests
+python3 analysis/make_synthetic_dataset.py             # regenerate the labelled demo dataset
+python3 -m pytest -q analysis/tests                    # 69 cases (pipeline, roofline, NMC, figures, audit)
+python3 analysis/tests/run_paper_check.py . /tmp/pc    # the M7 end-to-end check (also a CTest)
 ```
 
 The tests run against `analysis/tests/data/SYNTHETIC_DEMO` (two provenance groups, 38
